@@ -1,0 +1,42 @@
+// dnxpro storage schema, v1 (plan section 9.3). Binary only: values are
+// stored as protobuf wire format by the engine. There are intentionally no
+// WAL, transaction, sequence-number, expiry or counter messages.
+syntax = "proto3";
+package dnxpro.storage.v1;
+
+message RrsetValue {
+  uint32 schema_version = 1;
+  uint32 ttl_seconds = 2;
+  repeated bytes canonical_rdata = 3;
+  uint32 flags = 4;
+  // Stored RRsets are persistent local data and never expire by TTL.
+}
+
+message ZoneMetadata {
+  uint32 schema_version = 1;
+  uint32 dns_class = 2;
+  uint32 serial = 3;
+  uint32 flags = 4;               // bit0 authoritative: a miss under this zone is answered NXDOMAIN/NODATA locally; unset (default): a miss is forwarded upstream (D-22)
+  bytes canonical_apex_wire = 5;
+}
+
+message DomainSetState {
+  uint64 set_id = 1;
+  uint64 active_version = 2;      // keys of other versions are staging/orphans (plan 9.6)
+  uint64 entry_count = 3;
+}
+
+message ZoneFileState {
+  uint64 zone_id = 1;
+  uint64 active_generation = 2;   // file zones/<zone_id>-<generation>.dnxz; other generations are orphans
+  uint64 entry_count = 3;
+}
+
+message DatabaseMetadata {
+  uint32 schema_version = 1;
+  uint64 generation = 2;          // commit counter used as ETag/optimistic-concurrency token; NOT a log position
+  uint64 rules_generation = 3;    // bumped by every committed rule change
+  uint32 flags = 4;
+  repeated DomainSetState sets = 5;
+  repeated ZoneFileState zones = 6;
+}

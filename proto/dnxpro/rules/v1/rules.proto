@@ -1,0 +1,73 @@
+// dnxpro rewrite rule schema, v1 (plan section 10.2). RESERVED: the rules
+// engine is developed later (D-21); v1 ships only the PRE/POST hook points as
+// no-ops and these message definitions. Namespaces 0x06 (rules) and 0x08
+// (domain sets) stay unused until the engine exists.
+syntax = "proto3";
+package dnxpro.rules.v1;
+
+message Match {
+  // One of: exact name, suffix (name and all descendants), wildcard-subdomains-only.
+  enum NameMode { NAME_ANY = 0; EXACT = 1; SUFFIX = 2; SUBDOMAINS_ONLY = 3; }
+  NameMode name_mode = 1;
+  bytes name_wire = 2;            // canonical lower-case wire name
+  repeated uint32 qtypes = 3;     // empty = any
+  repeated bytes client_cidrs = 4;// packed (family|prefixlen|addr); empty = any
+  uint32 view_id = 5;
+  uint32 qclass = 6;              // 0 = IN
+}
+
+message CidrMap { bytes from_cidr = 1; bytes to_addr = 2; } // A/AAAA replacement
+
+message Action {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    // PRE actions
+    ANSWER = 1;            // synthesize rrsets from `records`
+    NXDOMAIN = 2;
+    NODATA = 3;
+    REFUSE = 4;
+    SERVFAIL = 5;
+    DROP = 6;
+    SINKHOLE = 7;          // A=0.0.0.0 / AAAA=:: with short TTL
+    FORWARD_GROUP = 8;     // choose upstream group by name
+    REDIRECT_CNAME = 9;    // answer CNAME to `target_name_wire`, resolve target
+    // POST actions
+    REPLACE_ADDR = 20;     // rewrite A/AAAA using `cidr_maps`
+    CLAMP_TTL = 21;        // min_ttl / max_ttl
+    STRIP_TYPES = 22;      // remove RR types listed in `types`
+    FILTER_AAAA = 23;      // drop AAAA from answers (return NODATA if none left)
+    BOGUS_TO_NXDOMAIN = 24;// if any answer addr in `cidr_list` -> NXDOMAIN
+    REBIND_PROTECT = 25;   // drop private/loopback answers
+    RETARGET_CNAME = 26;   // replace CNAME target
+    APPEND_RR = 27;
+    SET_RCODE = 28;
+  }
+  Kind kind = 1;
+  repeated bytes records = 2;       // wire RRs for ANSWER / APPEND_RR
+  repeated CidrMap cidr_maps = 3;
+  repeated bytes cidr_list = 4;
+  repeated uint32 types = 5;
+  uint32 min_ttl = 6;
+  uint32 max_ttl = 7;
+  bytes target_name_wire = 8;
+  string group = 9;
+  uint32 rcode = 10;
+  uint32 sinkhole_ttl = 11;
+}
+
+message Rule {
+  uint32 schema_version = 1;
+  uint64 id = 2;
+  string name = 3;                 // human label, unique
+  bool enabled = 4;
+  int32 priority = 5;              // lower number runs first
+  enum Stage { STAGE_UNSPECIFIED = 0; PRE = 1; POST = 2; }
+  Stage stage = 6;
+  Match match = 7;
+  repeated Action actions = 8;
+  bool stop = 9;                   // stop evaluating further rules at this stage
+  string comment = 10;
+  uint64 created_unix_seconds = 11;
+  uint64 updated_unix_seconds = 12;
+  string source = 13;              // "config" (immutable) | "api" | "tool" | "list:<id>"
+}

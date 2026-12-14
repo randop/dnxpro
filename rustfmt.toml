@@ -1,0 +1,2 @@
+# Project rustfmt: default rules, imports grouped per module path.
+edition = "2021"

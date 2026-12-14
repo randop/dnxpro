@@ -1,0 +1,252 @@
+// dnxpro control protocol, v1 (plan section 11.1): unix-socket request /
+// response protocol, binary Buffa messages. One request -> one response
+// except cursor-paginated lists. Strict protocol_version negotiation; stable
+// numeric error codes; mutating calls carry an optional expected_generation
+// for optimistic concurrency.
+syntax = "proto3";
+package dnxpro.control.v1;
+
+// Stable status codes (plan 11.1).
+enum Code {
+  OK = 0;
+  INVALID_ARGUMENT = 1;
+  NOT_FOUND = 2;
+  ALREADY_EXISTS = 3;
+  PERMISSION_DENIED = 4;
+  RESOURCE_EXHAUSTED = 5;
+  FAILED_PRECONDITION = 6;
+  UNAVAILABLE = 7;
+  INTERNAL = 8;
+  UNSUPPORTED_VERSION = 9;
+}
+
+message Status {
+  Code code = 1;
+  string message = 2;
+}
+
+message Request {
+  uint32 protocol_version = 1;
+  uint64 request_id = 2;
+  oneof body {
+    StatusRequest status = 10;
+    StatsRequest stats = 11;
+    QueryRequest query = 12;          // resolve a name through the full pipeline (diagnostics)
+    CacheRequest cache = 13;          // flush / stat / dump (bounded)
+    RecordRequest record = 14;        // put/get/delete/list RRsets in local data
+    ZoneRequest zone = 15;
+    RuleRequest rule = 16;            // RESERVED: rules engine later, v1 returns UNIMPLEMENTED
+    UpstreamRequest upstream = 17;    // list/health
+    ConfigRequest config = 18;        // reload, show effective (sanitized)
+    StorageRequest storage = 19;      // flush, compact, status
+    LogRequest log = 20;              // level, ring-buffer fetch
+    ShutdownRequest shutdown = 21;
+  }
+}
+
+message Response {
+  uint32 protocol_version = 1;
+  uint64 request_id = 2;
+  Status status = 3;                  // code + message; stable error codes
+  bytes next_cursor = 4;              // pagination for list-style calls
+  oneof body {
+    StatusResponse status_rsp = 10;
+    StatsResponse stats = 11;
+    QueryResponse query = 12;
+    CacheResponse cache = 13;
+    RecordResponse record = 14;
+    ZoneResponse zone = 15;
+    RuleResponse rule = 16;
+    UpstreamResponse upstream = 17;
+    ConfigResponse config = 18;
+    StorageResponse storage = 19;
+    LogResponse log = 20;
+    ShutdownResponse shutdown = 21;
+  }
+}
+
+message StatusRequest {}
+
+message StatusResponse {
+  string version = 1;
+  uint64 uptime_ms = 2;
+  uint64 generation = 3;
+  uint32 zones = 4;
+  uint32 records = 5;
+  string ring_tier = 6;               // io_uring capability tier from the probe
+  uint32 in_flight = 7;
+}
+
+message StatsRequest {}
+
+message KV {
+  string key = 1;
+  uint64 value = 2;
+}
+
+message StatsResponse {
+  repeated KV counters = 1;
+}
+
+message QueryRequest {
+  string name = 1;
+  uint32 rtype = 2;
+  string client = 3;
+  bool trace = 4;
+}
+
+message QueryAnswer {
+  string name = 1;
+  uint32 rtype = 2;
+  uint32 ttl = 3;
+  bytes rdata = 4;
+}
+
+message QueryResponse {
+  uint32 rcode = 1;
+  repeated QueryAnswer answers = 2;
+  bool from_local = 3;
+  uint64 elapsed_us = 4;
+}
+
+message CacheRequest {
+  Op op = 1;
+  enum Op { STAT = 0; FLUSH = 1; }
+}
+
+message CacheResponse {
+  uint32 zones = 1;
+  uint32 records = 2;
+  uint64 total_bytes = 3;
+  uint64 generation = 4;
+  bool flushed = 5;
+}
+
+message RecordRequest {
+  oneof op {
+    RecordList list = 1;
+    RecordPut put = 2;
+    RecordDelete delete = 3;
+  }
+}
+
+message RecordList {
+  string zone = 1;
+  bytes cursor = 2;
+  uint32 limit = 3;
+}
+
+message RecordPut {
+  string zone = 1;
+  string name = 2;
+  uint32 rtype = 3;
+  uint32 rclass = 4;
+  uint32 ttl = 5;
+  repeated bytes rdata = 6;
+  uint64 expected_generation = 7;      // optional optimistic-concurrency token
+}
+
+message RecordDelete {
+  string zone = 1;
+  string name = 2;
+  uint32 rtype = 3;
+  uint32 rclass = 4;
+  uint64 expected_generation = 5;
+}
+
+message RecordInfo {
+  string name = 1;
+  uint32 rtype = 2;
+  uint32 rclass = 3;
+  uint32 ttl = 4;
+  repeated bytes rdata = 5;
+}
+
+message RecordResponse {
+  repeated RecordInfo records = 1;
+  bool changed = 2;
+}
+
+message ZoneRequest {
+  oneof op {
+    ZoneList list = 1;
+    ZonePut put = 2;
+    ZoneDelete delete = 3;
+  }
+}
+
+message ZoneList {}
+
+message ZonePut {
+  string zone = 1;
+  bool authoritative = 2;
+  uint64 expected_generation = 3;
+}
+
+message ZoneDelete {
+  string zone = 1;
+  uint64 expected_generation = 2;
+}
+
+message ZoneInfo {
+  string zone = 1;
+  bool authoritative = 2;
+  uint32 records = 3;
+}
+
+message ZoneResponse {
+  repeated ZoneInfo zones = 1;
+  bool changed = 2;
+}
+
+message RuleRequest {}   // RESERVED: rules engine later (D-21)
+
+message RuleResponse {}
+
+message UpstreamRequest {}
+
+message UpstreamInfo {
+  string address = 1;
+  string domain = 2;
+  bool healthy = 3;
+  uint32 failures = 4;
+}
+
+message UpstreamResponse {
+  repeated UpstreamInfo upstreams = 1;
+}
+
+message ConfigRequest {
+  Op op = 1;
+  enum Op { SHOW = 0; RELOAD = 1; }
+}
+
+message ConfigResponse {
+  bool reloaded = 1;
+  string effective = 2;               // sanitized effective configuration
+  string error = 3;
+}
+
+message StorageRequest {
+  Op op = 1;
+  enum Op { STATUS = 0; FLUSH = 1; COMPACT = 2; VERIFY = 3; }
+}
+
+message StorageResponse {
+  bool flushed = 1;
+  string status = 2;
+}
+
+message LogRequest {
+  string level = 1;                    // empty = query only
+  uint32 tail = 2;                     // lines to fetch from the RAM ring
+}
+
+message LogResponse {
+  string level = 1;
+  repeated string lines = 2;
+}
+
+message ShutdownRequest {}
+
+message ShutdownResponse {}
