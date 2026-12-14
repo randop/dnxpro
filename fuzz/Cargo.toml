@@ -1,0 +1,56 @@
+[package]
+name = "dnxpro-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+# Run with (requires nightly and cargo-fuzz):
+#   cargo +nightly fuzz run wire -- -max_total_time=120
+# The parent crate must be built with --all-features so `dnxpro::core`
+# (feature "server") exists. libfuzzer-sys is pinned by cargo-fuzz.
+
+[dependencies]
+libfuzzer-sys = "0.4"
+dnxpro = { path = "..", features = ["server", "tool", "api", "api-json", "test-util"] }
+
+[[bin]]
+name = "wire"
+path = "fuzz_targets/wire.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "wire_roundtrip"
+path = "fuzz_targets/wire_roundtrip.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "control_frame"
+path = "fuzz_targets/control_frame.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "http_request"
+path = "fuzz_targets/http_request.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "json"
+path = "fuzz_targets/json.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "key"
+path = "fuzz_targets/key.rs"
+test = false
+doc = false
+bench = false

@@ -1,0 +1,65 @@
+# dnxpro configuration (plan section 13.1, adapted to the v1 config
+# contract). Read once at startup and on reload; the daemon never writes
+# this file. Validation is strict: unknown keys are errors, and startup
+# fails when a required limit cannot be enforced.
+#
+# This sample uses the on-device defaults: bind :53 on all IPv4, serve
+# the private ranges only, forward to the site resolvers, keep the
+# durable store under /userdata/dnxpro.
+
+[server]
+# Listeners: "udp://IP:PORT", "tcp://IP:PORT", or bare "IP:PORT" (UDP).
+listeners = ["udp://0.0.0.0:53", "tcp://0.0.0.0:53"]
+# Pre-allocated in-flight query slab (hard cap 256).
+max_inflight = 64
+# Per-query deadline in seconds.
+query_deadline_secs = 5
+# Refuse unqualified names (dnsmasq `domain-needed`).
+domain_needed = true
+# Do not forward reverse lookups of private ranges (dnsmasq `bogus-priv`).
+bogus_priv = true
+
+[acl]
+# Default: private and loopback ranges only. Never an open resolver
+# (AGENTS.md rule 21). Widen deliberately, and never to 0.0.0.0/0.
+allow = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "100.64.0.0/10", "::1/128", "fe80::/10", "fc00::/7"]
+
+[upstream]
+# failover (try in order, retry on timeout/SERVFAIL) | all-servers
+# (query all, first valid wins) | strict-order (never reorder).
+mode = "failover"
+# Global upstreams: "ip:port" or dnsmasq-style "ip#port".
+# Upstream answers are NEVER cached by dnxpro.
+servers = ["10.0.0.1:53", "10.0.0.2:53"]
+# Per-domain rules, dnsmasq `server=/dom/ip` form:
+#   "/corp.example/10.0.0.1:53"   route corp.example to a resolver
+#   "/lan/"                        local-only: never forward (dnsmasq local=)
+per_domain = ["/corp.example/10.0.0.1:53", "/lan/"]
+# Optional resolv.conf import (re-read on mtime change).
+resolv_file = ""
+# Pre-created upstream UDP socket pool (2..32).
+pool = 8
+
+[admin]
+# Durable store directory (UBIFS on the target). Engine files only:
+# no wal/, no logs, no counters.
+store_path = "/userdata/dnxpro/store"
+# Live record cap; startup fails if the dataset exceeds it
+# (scale-up path is plan D-15).
+record_cap = 10000
+# Fail startup unless the store is on UBIFS (device profile; false in
+# host dev/test builds).
+require_ubifs = false
+# Hosts files merged into the RAM admin index at load.
+hosts_files = ["/etc/hosts"]
+# Address overrides, dnsmasq `address=/name/ip` form.
+# address = ["/router.lan/192.168.1.1"]
+
+[control]
+# Unix control socket (tmpfs only, never on UBIFS), mode 0660,
+# group dnxadmin.
+path = "/run/dnxpro/dnxpro.sock"
+
+[logging]
+# RAM ring only; no log files on NAND.
+level = "info"

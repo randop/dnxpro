@@ -1,0 +1,148 @@
+openapi: 3.0.3
+info:
+  title: dnxapi
+  version: 1.0.0
+  description: >
+    HTTP REST edge for dnxpro. dnxapi is a separate, stateless process that
+    translates HTTP into control-protocol requests over the unix socket; it
+    never opens the database and never binds :53. HTTP/1.1 only,
+    Content-Length bodies (chunked requests are rejected). Errors are
+    RFC 9457 application/problem+json.
+servers:
+  - url: http://127.0.0.1:8080
+    description: Default loopback bind; non-loopback binds require an
+      explicit config flag and a configured token.
+security:
+  - bearerAuth: []
+paths:
+  /status:
+    get:
+      summary: Daemon status (version, uptime, io_uring tier, listeners)
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        "401": { $ref: "#/components/responses/Problem" }
+  /stats:
+    get:
+      summary: Query/answer/cache counters, latency histogram, RSS
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+  /cache:
+    get:
+      summary: Admin read-cache stats (admin-managed records only)
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+  /cache/flush:
+    post:
+      summary: Force a cache reload from the durable store
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+  /zones:
+    get:
+      summary: List local zones
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+  /zones/{name}:
+    put:
+      summary: Create/update a local zone (admin scope)
+      parameters: [{ name: name, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                authoritative: { type: boolean, default: false }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        "403": { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete a zone and its records (admin scope)
+      parameters: [{ name: name, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        "404": { $ref: "#/components/responses/Problem" }
+  /records/{name}/{type}:
+    get:
+      summary: Get an RRset from local data
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+        - { name: type, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        "404": { $ref: "#/components/responses/Problem" }
+    put:
+      summary: Put an RRset (admin scope; durable commit before ack)
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+        - { name: type, in: path, required: true, schema: { type: string } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [ttl, rdata]
+              properties:
+                ttl: { type: integer, format: int32, minimum: 0 }
+                rdata: { type: array, items: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        "400": { $ref: "#/components/responses/Problem" }
+    delete:
+      summary: Delete an RRset (admin scope)
+      parameters:
+        - { name: name, in: path, required: true, schema: { type: string } }
+        - { name: type, in: path, required: true, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+  /upstreams:
+    get:
+      summary: Upstream list and health
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+  /config/reload:
+    post:
+      summary: Reload configuration from disk
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+  /shutdown:
+    post:
+      summary: Orderly shutdown (admin scope)
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+  /query:
+    get:
+      summary: Diagnostic resolve through the real pipeline
+      parameters:
+        - { name: name, in: query, required: true, schema: { type: string } }
+        - { name: type, in: query, required: false, schema: { type: string } }
+      responses:
+        "200": { $ref: "#/components/responses/Json" }
+        "400": { $ref: "#/components/responses/Problem" }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: >
+        Salted-hash token file; constant-time comparison; per-token scope
+        read or admin. When no token is configured, dnxapi trusts loopback
+        connections only.
+  responses:
+    Json:
+      description: application/json response
+      content:
+        application/json:
+          schema: { type: object }
+    Problem:
+      description: RFC 9457 problem+json error
+      content:
+        application/problem+json:
+          schema:
+            type: object
+            required: [type, title, status]
+            properties:
+              type: { type: string }
+              title: { type: string }
+              status: { type: integer }
+              detail: { type: string }
+              instance: { type: string }

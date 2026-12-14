@@ -1,0 +1,31 @@
+#!/bin/sh
+# S41dnxapi — start the dnxapi HTTP REST server.
+# Starts only after dnxpro reports ready; disabled by default in
+# minimal images (dnxapi is an optional, separable component).
+DAEMON=/usr/bin/dnxapi
+CONF=/etc/dnxpro/dnxapi.toml
+PID=/run/dnxapi.pid
+CTL=/run/dnxpro/dnxpro.sock
+
+start() {
+    [ -x "$DAEMON" ] || exit 5
+    [ -S "$CTL" ] || { echo "dnxpro not ready"; exit 6; }
+    printf 'starting dnxapi: '
+    start-stop-daemon -S -b -m -p "$PID" -x "$DAEMON" -- "$CONF"
+    echo OK
+}
+
+stop() {
+    printf 'stopping dnxapi: '
+    start-stop-daemon -K -p "$PID" -x "$DAEMON" -o 2>/dev/null
+    rm -f "$PID"
+    echo OK
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart) stop; start ;;
+    *) echo "usage: $0 {start|stop|restart}" ; exit 1 ;;
+esac
+exit 0

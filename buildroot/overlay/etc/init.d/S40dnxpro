@@ -1,0 +1,48 @@
+#!/bin/sh
+# S40dnxpro — start the dnxpro DNS server.
+# Starts after the persistent data volume is mounted; waits until the
+# daemon reports ready on the control socket before signaling success so
+# S41dnxapi and anything after it never race a cold cache.
+DAEMON=/usr/bin/dnxpro
+CONF=/etc/dnxpro/dnxpro.toml
+PID=/run/dnxpro.pid
+CTL=/run/dnxpro/dnxpro.sock
+
+start() {
+    [ -x "$DAEMON" ] || exit 5
+    mkdir -p /run/dnxpro
+    chmod 0750 /run/dnxpro
+    printf 'starting dnxpro: '
+    start-stop-daemon -S -b -m -p "$PID" -x "$DAEMON" -- "$CONF"
+    # Bounded readiness wait: the daemon logs "ready" when armed.
+    i=0
+    while [ ! -S "$CTL" ] && [ $i -lt 50 ]; do
+        sleep 0.1
+        i=$((i + 1))
+    done
+    [ -S "$CTL" ] && echo OK || echo "FAILED (no control socket)"
+}
+
+stop() {
+    printf 'stopping dnxpro: '
+    # Orderly shutdown drains in-flight queries and flushes the store.
+    if [ -S "$CTL" ]; then
+        dnxtool --socket "$CTL" shutdown >/dev/null 2>&1
+    fi
+    start-stop-daemon -K -p "$PID" -x "$DAEMON" -o 2>/dev/null
+    rm -f "$PID"
+    echo OK
+}
+
+restart() {
+    stop
+    start
+}
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart) restart ;;
+    *) echo "usage: $0 {start|stop|restart}" ; exit 1 ;;
+esac
+exit 0

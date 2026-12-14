@@ -1,0 +1,10 @@
+# dnxapi configuration. Tokens are bearer strings compared in constant
+# time; read_tokens see status/stats/lists, admin_tokens can change
+# records, zones, config and shutdown. On the target, keep this file
+# root-owned (0600) and provision tokens out-of-band. With no tokens
+# configured, dnxapi trusts loopback connections only.
+
+listen = "127.0.0.1:8080"
+path = "/run/dnxpro/dnxpro.sock"
+# read_tokens = ["..."]
+# admin_tokens = ["..."]
