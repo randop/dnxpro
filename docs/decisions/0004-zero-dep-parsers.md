@@ -4,6 +4,14 @@
   and `thiserror` the error surface outside `src/io`; the strict TOML subset
   and the `api-json` codec remain zero-dep by design (D-3). See
   docs/third-party-components.md.
+- HTTP superseded 2026-12-14 — the hand-rolled parser/response builder in
+  `src/api/http.rs` (and the direct `httparse` dependency) are deleted;
+  `dnxapi` now serves HTTP with hyper 1.x (`http1` + `server`) on the
+  project's io_uring `hyper::rt` adapters and timer (plan §12, D-23).
+  Hyper owns parsing, keep-alive, `Date` and framing; `src/api/http.rs`
+  keeps only the adapters, the bounded body collect and the service.
+  `httparse` remains in the tree solely as hyper's internal parser.
+  Wire behaviour is covered by `tests/api_http.rs`.
 - Original status: accepted
 - Date: 2026-12-13
 

@@ -1,21 +1,23 @@
 # dnxpro — Project Plan
 
 **Project:** dnxpro
-**Document:** Technical project plan and implementation baseline, revision 2
-**Status:** Proposed; platform, kernel and storage assumptions require hardware validation (Phase 0–1 gates)
+**Document:** Technical project plan and implementation baseline, revision 5
+**Revision 5 changes:** the legacy-config converter is removed (there is no legacy-config importer in any binary); the Coordinode LSM (`coordinode-lsm-tree`) is confirmed as the critical, shipped storage engine — the interim snapshot store is superseded (D-20)
+**Revision 4 change:** the HTTP-edge JSON codec is the `serde-json-core` crate (D-3, §4, §4.3, §12.5)
+**Status:** Revision 5. The ARMv7 static-musl Rust target, `io-uring` crate usage on ARMv7, and the core io_uring opcode subset are proven on this board/kernel class (exact firmware still recorded in Phase 0); the storage engine (Coordinode `IoUringRawFs`), TCP listener and upstream-pool paths, and `dnxapi`/hyper remain Phase 1 proof gates (§20, §22)
 **Target:** Luckfox Pico Max (RV1106 family), SPI NAND, Buildroot Linux; host Linux (x86-64/aarch64) for development and CI
-**Primary language:** Rust
+**Primary language:** Rust (target: static `armv7-unknown-linux-musleabihf`, musl)
 **I/O model:** Linux `io_uring` for the entire data plane (network, files, timers, control socket)
 **Schema/encoding:** Buffa-generated Protocol Buffers, binary only (storage records and control protocol)
 **Storage engine:** `coordinode-lsm-tree` over `IoUringRawFs` (`io-uring-raw`)
 **Filesystem:** UBIFS on UBI
-**Date:** 2026-12-13
+**Date:** 2026-12-14
 
 ---
 
 ## 1. Executive summary
 
-dnxpro is a small, memory-bounded DNS server for resource-constrained Linux devices. It does what dnsmasq's DNS half does (forwarder with per-domain upstreams, no caching of upstream answers, local records, hosts files, address overrides, bogus-IP filtering) and adds three things dnsmasq does not do:
+dnxpro is a small, memory-bounded DNS server for resource-constrained Linux devices. It provides conventional forwarding-resolver behaviour (per-domain upstreams, no caching of upstream answers, local records, hosts files, address overrides, bogus-IP filtering) and adds three things:
 
 1. **Durable admin data, fully resident read cache**: about 100 zones with about 10 records each (roughly 1,000 records, a few hundred KiB) are stored durably on SPI NAND/UBIFS and held completely in a bounded RAM index for serving, so steady-state lookups never touch disk.
 2. **Reply rewriting hooks**: a rules engine that pre-processes queries and post-processes and rewrites results is **developed later**; v1 ships the pre/post hook points as no-ops (D-21).
@@ -31,6 +33,8 @@ It ships as three cooperating executables:
 
 Only `dnxpro` opens the LSM database (the engine is single-process). `dnxtool` and `dnxapi` are stateless clients of the control protocol, which keeps the attack surface of the DNS process small and lets the API be stopped, upgraded or omitted from the image independently.
 
+dnxpro does not embed or link any external resolver daemon; references to legacy-resolver behaviour below are behavioural comparisons only (governing rule 8; mapping: §13.2).
+
 ### Governing design rules
 
 1. Preserve the boot chain; let UBI/UBIFS manage NAND.
@@ -40,6 +44,7 @@ Only `dnxpro` opens the LSM database (the engine is single-process). `dnxtool` a
 5. The database holds only DNS records and metadata, and every durability claim is traceable to a tested flush-on-commit sequence.
 6. Rewriting a reply is a deliberate, logged, rule-driven act; never a side effect.
 7. Only admin-managed data is read-cached; answers from upstream (internet) resolvers are never stored in RAM or on flash (§8.6).
+8. **dnsmasq is a behavioural reference only — never integrate it.** Do not link, embed, copy, invoke, or depend on dnsmasq (binary, libraries, config or runtime files) in any binary, test that ships, or the target image. Never mirror its option, variable, function, file, or field names in dnxpro identifiers, config keys, proto fields, or control/REST fields — use generic domain terms (upstream, forwarder, local zone, address override, bogus-answer filter). The only sanctioned uses are reading its manual and comparing observable DNS behaviour in lab tests; the legacy-option mapping lives in documentation only (§13.2).
 
 ### Critical hardware principle (unchanged)
 
@@ -54,7 +59,7 @@ Boot ROM and bootloader regions stay raw and untouched. The goal is **all usable
 ### 2.1 Goals
 
 1. Serve DNS over UDP and TCP (RFC 1035, RFC 7766 TCP behavior, EDNS(0) per RFC 6891) on IPv4 and IPv6.
-2. Act as a **forwarder** with dnsmasq-style upstream selection (global servers, per-domain servers, strict-order or all-servers, health tracking, failover). **Upstream answers are never cached**; only admin-managed records are read-cached.
+2. Act as a **forwarder** with conventional upstream selection (global servers, per-domain servers, strict-order or all-servers, health tracking, failover). **Upstream answers are never cached**; only admin-managed records are read-cached.
 3. *(On hold, D-19)* Iterative recursion from the root: it needs retained delegation data, which is a cache of upstream data, so it is not part of v1.
 4. Serve **local data**: hosts-file entries, `address`-style overrides, authoritative local zones and RRsets from the disk database.
 5. **Rewrite replies** (and short-circuit queries) with a rule engine, **developed later (v1 ships only the pre/post hook points, D-21)**: synthesize, block, replace addresses, clamp TTLs, strip types, filter AAAA, bogus-IP to NXDOMAIN, DNS-rebind protection, CNAME retargeting.
@@ -66,11 +71,8 @@ Boot ROM and bootloader regions stay raw and untouched. The goal is **all usable
 
 ### 2.2 Non-goals for the first release
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:1711811b293b25fd5b1ea41d82f68e3d4699122247c5ea56581fedddde83fbc6 -->
-
-- DHCP, TFTP, router-advertisement or any other dnsmasq non-DNS function.
+- DHCP, TFTP, router-advertisement or any other non-DNS function of a legacy all-in-one resolver.
+- Integration with, or runtime dependence on, any external resolver daemon — including dnsmasq (governing rule 8). It is a behavioural reference only.
 - Caching of upstream (internet) DNS answers of any kind: positive, negative, stale, prefetched or persisted.
 - Iterative recursion from the root (on hold, D-19).
 - DNSSEC **validation** (the server passes DO/AD/RRSIG data through when no rewrite touched the answer; validation is a later milestone, see §22 D-6).
@@ -79,11 +81,9 @@ Boot ROM and bootloader regions stay raw and untouched. The goal is **all usable
 - MongoDB compatibility, BSON, general document queries, JSON persistence or JSON configuration.
 - Distributed operation, replication, clustering.
 - TLS termination in `dnxapi` (v1 binds loopback/LAN and documents a reverse-proxy or VPN; see §12.6).
-- Loading upstream data or an unbounded dataset into RAM. In v1 the entire bounded admin dataset, including its key index and RRsets, is resident (§9.7, D-15). Rewrite rules are deferred (D-21).
+- Loading the full dataset, full key index, all rules or all RRsets into RAM.
 - Direct NAND/MTD programming from the application.
 - Unverified repartitioning of a production board.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ---
 
@@ -108,11 +108,11 @@ The build must record the exact SDK commit, kernel version, board configuration 
 
 ### 3.2 Kernel and io_uring capability tiers
 
-The Luckfox RV1106 SDK is **believed to ship a Linux 5.10-series kernel**. This is the single most important fact for the "io_uring all the way" requirement because io_uring capabilities grew substantially after 5.10. The plan therefore defines capability tiers, probed at runtime with `IORING_REGISTER_PROBE`, and implements the data plane so that **Tier A is sufficient**. Tier B is an optimization.
+The target board's Buildroot kernel is a 5.10-class kernel with `CONFIG_IO_URING=y`. The following io_uring operations are **proven in production use on this board/kernel class** by a static ARMv7 musl Rust deployment using the `io-uring` crate: `RECVMSG`/`SENDMSG` (including `IP_PKTINFO` ancillary data on receive), `RECV`/`SEND`, `TIMEOUT` and `ASYNC_CANCEL`, probed at startup with `IORING_REGISTER_PROBE` and verified by a loopback exchange, failing closed when unavailable. `ACCEPT` and `CONNECT` (required by dnxpro's TCP listeners and upstream pool) are long-standing Tier A-class opcodes but are **not** covered by that proof; Phase 0/1 probes them on the exact firmware before any code assumes them. The plan therefore still defines capability tiers, probed at runtime, and implements the data plane so that **Tier A is sufficient**. Tier B is an optimization.
 
 | Tier | Kernel (per upstream io_uring history; **verify on target**) | Operations used |
 |---|---|---|
-| **A: baseline (required)** | ≥ 5.10 | `RECVMSG`, `SENDMSG`, `ACCEPT`, `CONNECT`, `READ`/`WRITE` (incl. fixed buffers), `FSYNC`, `OPENAT`, `CLOSE`, `STATX`, `TIMEOUT`, `LINK_TIMEOUT`, `ASYNC_CANCEL`, `POLL_ADD` (single-shot), `PROVIDE_BUFFERS`, registered files/buffers, eventfd registration, probe |
+| **A: baseline (required)** | ≥ 5.10 | `RECVMSG`, `SENDMSG`, `RECV`, `SEND`, `TIMEOUT`, `ASYNC_CANCEL` (proven on target class); `ACCEPT`, `CONNECT`, `READ`/`WRITE` (incl. fixed buffers), `FSYNC`, `OPENAT`, `CLOSE`, `STATX`, `LINK_TIMEOUT`, `POLL_ADD` (single-shot), `PROVIDE_BUFFERS`, registered files/buffers, eventfd registration, probe (probed in Phase 0/1) |
 | **B: optimized (optional)** | ≥ 5.19 / 6.x | multishot `ACCEPT`, multishot `RECV`/`RECVMSG`, ring-mapped provided buffer rings, `SOCKET` op, multishot poll |
 
 Tier A design consequences (these are requirements, not suggestions):
@@ -137,7 +137,7 @@ CONFIG_IPV6=y        # if IPv6 service is required
 
 Also verify at runtime that io_uring is not disabled by sysctl/policy (`kernel.io_uring_disabled` exists only on newer kernels) and that the dnxpro user may create a ring.
 
-The `io-uring-raw` backend targets Linux systems that cannot use the architecture-specific `io-uring` crate bindings. Its ARM32 compile and runtime behavior is a **hard proof-of-concept gate** (Phase 1). The repository description is not proof that the exact RV1106 kernel/toolchain combination works.
+Ring access in `src/io` uses the **`io-uring` crate** (pinned exactly in `Cargo.lock`, currently `=0.7.17`). It provides typed submission-entry builders for the Tier A opcodes (`RecvMsg`, `SendMsg`, `Accept`, `Connect`, `Timeout`, `LinkTimeout`, `AsyncCancel`, `Fsync`, `OpenAt`, `Statx`, `Fadvise`), setup options including `setup_attach_wq`, `Submitter` registration of files, buffers and eventfds, and `register::Probe`. **Its prebuilt bindings cover only 64-bit targets; 32-bit ARM is refused at compile time** ([docs.rs/io-uring](https://docs.rs/io-uring/latest/io_uring/)). The proven workaround on this target is `--cfg io_uring_skip_arch_check` in `.cargo/config.toml` for `armv7-unknown-linux-musleabihf`, used **only after** `scripts/check-io-uring-abi.sh` proves the crate's selected x86_64 kernel-ABI definitions are layout-identical on ARMv7: C `_Static_assert`s on sizes/alignments and non-padding field offsets/widths of the core structs (`io_uring_sqe`, `io_uring_cqe`, `io_uring_params`, ring offsets, `__kernel_timespec`, …), plus a bindgen comparison of ARM-generated bindings compiled with rustc. The check script carries a guard on the pinned crate version and must be re-run — and its guard updated — whenever the `io-uring` crate is bumped; never remove the check while the bypass is in use. (Vendoring generated ARMv7 bindings is retained only as a fallback if this gate ever fails.) The Coordinode engine's `io-uring-raw` backend (`IoUringRawFs`) is a separate ring (Ring B); whether it can share the crate and bindings is checked in Phase 1 (D-24). ARM32 compile and runtime behaviour of the crate and of the raw backend remains a **hard proof-of-concept gate** (Phase 1).
 
 ### 3.3 Definition of "io_uring all the way"
 
@@ -174,6 +174,7 @@ Phase 1–3 must map each row to a real engine/runtime setting or to an applicat
 | LSM file-descriptor cache | 16 entries |
 | io_uring SQ/CQ depth | 128 (network ring), 32 (storage ring) initial |
 | Thread stacks | ≤ 3 threads × 256 KiB |
+| Static binary size | ≤ 2 MiB per binary target (reference class: ≈1.1 MiB stripped static ELFs on this target); recorded per release (§15.2) |
 | **Process RSS target** | **≤ 32 MiB steady state (proposal; the engine's filters, index blocks and internal buffers are *additional* to the block cache)** |
 | Admin dataset in RAM | **The entire dataset (cap 2 MiB); never anything larger** |
 
@@ -181,13 +182,13 @@ Phase 1–3 must map each row to a real engine/runtime setting or to an applicat
 |---|---:|
 | Concurrent HTTP connections | 16 max |
 | Per-connection buffers | 16 KiB request + 32 KiB response cap |
-| **Process RSS target** | **≤ 6 MiB** |
+| **Process RSS target** | **≤ 8 MiB** (proposal; hyper's code and buffers are included) |
 
 `dnxtool` is a short-lived client; target ≤ 2 MiB RSS.
 
 ### 3.5 Workload and sizing envelope
 
-- **Use case:** internal DNS for Kubernetes and the company WAN. Upstream is one or two dnsmasq-class resolvers that do their own caching and resolving.
+- **Use case:** internal DNS for Kubernetes and the company WAN. Upstream is one or two conventional caching forwarders that do their own caching and resolving.
 - **Admin dataset:** about 100 zones with about 10 records each, so roughly 1,000 RRsets. At about 150 bytes per record in the index (key, value, overhead) that is about 150 KiB; the 10× envelope (10,000 records) is about 1.5 MiB. The whole dataset is resident in RAM.
 - **Consequences:** steady-state queries never read disk; disk is touched only by commits and the startup load. The LSM compaction, zone-file extents and pinned arena built for much larger data are not exercised at this scale (D-15, D-20). A ~150 KiB compact sorted index is also the first realistic chance of staying resident in L2; the RV1106 L2 size must be verified and residency measured, not assumed.
 - **Scale-up trigger:** more than 10,000 records or a RAM index above 2 MiB enables the zone-file read path (§9.7).
@@ -199,20 +200,20 @@ Phase 1–3 must map each row to a real engine/runtime setting or to an applicat
 
 | Concern | Selected technology | Reason / qualification |
 |---|---|---|
-| Async runtime | **None.** Purpose-built io_uring reactor in `src/io` | No tokio/mio (epoll-based); smaller footprint; full control over op submission and buffer lifetimes |
+| Async runtime | **No tokio runtime and no general-purpose executor.** `src/io` reactor over the `io-uring` crate; `dnxpro` core is explicit state machines; `dnxapi` runs hyper futures on a small single-threaded io_uring executor (`src/io/exec.rs`) | No epoll-based runtime; small footprint; full control over op submission and buffer lifetimes |
 | LSM storage | `coordinode-lsm-tree` | Pure-Rust embedded LSM with point, multi-get, prefix/range scan and compaction |
 | Engine file backend | `IoUringRawFs` (`io-uring-raw` feature) | Raw Linux io_uring backend; avoids the normal backend's 64-bit-only bindings |
-| Ring bindings in `src/io` | Own thin raw-syscall wrapper (reusing/auditing the same approach as `io-uring-raw`) | Keeps one consistent, ARM32-safe ABI layer; **decision D-1** (§22): reuse the engine's raw layer vs. own it |
+| Ring access in `src/io` | **`io-uring` crate `=0.7.17`** with `--cfg io_uring_skip_arch_check`, gated by the ABI check script | Typed opcodes, probe, registration, `attach_wq`, maintained upstream; proven on ARMv7 on this board (§3.2, **D-1 resolved**); the raw layer in the zone-read prototype is the fallback |
 | Schema / wire for internal data | Buffa + `.proto`, binary only | Storage values and control protocol |
 | DNS wire codec | **Own minimal codec** in `src/core/codec.rs` | Bounded, allocation-aware, fuzzed. `hickory-proto` is used only as a **dev-dependency oracle** in tests (it pulls async runtime code) |
-| HTTP parsing | `httparse` (pure Rust, `no_std`-capable) + own router | Small, audited parser; no HTTP framework |
-| HTTP edge JSON | Minimal serializer/parser behind feature `api-json` | See D-3; never used outside `dnxapi` |
+| HTTP server | **hyper 1.x** (`http1` + `server` features only) with `http`, `http-body-util`, `bytes`; own tiny router | Correct, widely used HTTP/1 implementation (parsing, keep-alive, size limits, `Date`); no HTTP framework. hyper's `tokio` dependency (`sync` feature only) is accepted; the tokio runtime, `hyper-util` and tokio I/O features are forbidden. Measured: about +176 KB on x86-64 (`opt-level = "s"`, LTO) for a minimal http1 server plus the io-uring crate; ARM32 size is measured in Phase 1 |
+| HTTP edge JSON | **`serde-json-core` 0.7** (https://github.com/rust-embedded-community/serde-json-core) behind feature `api-json`: typed-DTO deserialization (`from_slice_escaped`) and bounded-`Value` serialization (`to_slice`) in `src/api/json.rs` | See D-3; never used outside `dnxapi`. The crate is `no_std`/allocation-light (no dynamic `Value`, no `deserialize_any` — requests are typed DTOs), integers parse directly into the target integer types (no float detour, u64 precision preserved), MSRV 1.87 matches §4.2. The full `serde_json` crate is not used |
 | Config format | TOML, parsed once at startup/reload | No JSON config |
 | Key encoding | Custom Rust binary codec | Lexicographic order for DNS suffix scans |
 | Durability | Flush-on-commit (no WAL) | Atomic batch to memtable, then synchronous durable flush before acknowledgment; the engine manifest is the only bookkeeping. Requires the Phase 1/5 crash-atomicity verification gate |
 | Filesystem | UBIFS on UBI | Raw-NAND-aware, wear-leveled |
 | Randomness | `getrandom` syscall | Transaction IDs, source ports, 0x20 casing, cookies |
-| Build | Luckfox Buildroot SDK + Rust cross-build | Overlay deployment |
+| Build | musl.cc ARMv7 cross toolchain + Rust `armv7-unknown-linux-musleabihf` via `scripts/` | Static musl proven on target (§15.2); no target-libc matching, no target-side `liburing` |
 | Rust conventions | [BeautifulRust](https://github.com/morganlinton/BeautifulRust) agent skills (`rust-best-practices`, `rust-review`, `rust-port`) and its tested clippy config | Distilled from the Google, Rust API, Effective Rust, Design Patterns and Microsoft guides; project overrides listed in `AGENTS.md` |
 | Error types | `thiserror` outside `src/io`; hand-written errors in `src/io` | Compile-time only; keeps the io layer dependency-free (decision D-14) |
 
@@ -228,7 +229,7 @@ One Cargo package, one library crate, three binaries. Features keep each binary 
 [package]
 name = "dnxpro"
 edition = "2021"
-rust-version = "1.81"          # required by the #[expect]-based lints; raise deliberately
+rust-version = "1.99"          # required by the pinned coordinode-lsm-tree revision; raise deliberately only
 
 # [lints] block copied from BeautifulRust lints/lints.toml plus project additions (§23)
 
@@ -236,8 +237,8 @@ rust-version = "1.81"          # required by the #[expect]-based lints; raise de
 default = []
 server   = ["dep:coordinode-lsm-tree", "dep:buffa"]   # core + storage + io
 tool     = ["dep:buffa"]                              # CLI + control client
-api      = ["dep:buffa", "dep:httparse"]              # HTTP + control client
-api-json = ["api"]                                    # JSON only at HTTP edge
+api      = ["dep:buffa", "dep:hyper", "dep:http-body-util", "dep:bytes"]   # HTTP + control client
+api-json = ["api", "dep:serde-json-core"]            # JSON only at HTTP edge (src/api)
 metrics  = []                                         # extra counters, test builds first
 
 [[bin]]
@@ -256,19 +257,54 @@ path = "src/bin/dnxapi.rs"
 required-features = ["api"]
 
 [dependencies]
-coordinode-lsm-tree = { git = "https://github.com/structured-world/coordinode-lsm-tree", rev = "<reviewed-commit-sha>", default-features = false, features = ["std", "io-uring-raw"], optional = true }
+# `coordinode-lsm-tree`: v8.1.1
+coordinode-lsm-tree = { git = "https://github.com/structured-world/coordinode-lsm-tree", rev = "708fe5fd62a5b5d36011ef031185c6f7860fc39d", default-features = false, features = ["std", "io-uring-raw"], optional = true }
 buffa    = { version = "=0.9.2", default-features = false, features = ["std"], optional = true }
-httparse = { version = "1", default-features = false, optional = true }
+io-uring = "=0.7.17"                                   # src/io, all binaries; ARMv7 via gated io_uring_skip_arch_check (§3.2)
+libc     = "0.2"                                       # startup socket/bind/setsockopt and constants
+hyper    = { version = "1", default-features = false, features = ["http1", "server"], optional = true }
+http-body-util = { version = "0.1", optional = true }
+bytes    = { version = "1", optional = true }
+serde-json-core = { version = "0.7", optional = true }  # src/api only, feature api-json (D-3)
 
 [profile.release]
-opt-level = "s"      # re-evaluate "z" vs "s" vs 3 with benchmarks
+opt-level = "z"      # proven ≈1.1 MiB static binaries on target; revisit only with measurements
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+overflow-checks = true
 strip = true
 ```
 
-Rules: no Buffa JSON generation; do not enable Coordinode's `parallel` feature (one explicitly controlled compaction worker); do not add the normal `io-uring` feature on ARM32 unless a later cross-build proves it; optional metrics enabled in test builds first.
+`.cargo/config.toml` (ARMv7 musl target; mirrors `scripts/bootstrap-arm-musl.sh`, §15.2):
+
+```toml
+[target.armv7-unknown-linux-musleabihf]
+linker = "armv7l-linux-musleabihf-gcc"
+rustflags = ["-C", "target-feature=+crt-static", "--cfg", "io_uring_skip_arch_check"]
+
+[alias]
+arm-release = "build --release --target armv7-unknown-linux-musleabihf"
+```
+
+The arch-check bypass is conditional: `scripts/arm-release.sh` runs `scripts/check-io-uring-abi.sh` first and refuses to build if the ABI equivalence check fails for the pinned `io-uring` version (§3.2).
+
+Rules: no Buffa JSON generation; do not enable Coordinode's `parallel` feature (one explicitly controlled compaction worker); the `io_uring_skip_arch_check` bypass may be used only while the ABI check passes for the pinned crate version (update the check's version guard on every `io-uring` bump); optional metrics enabled in test builds first.
+
+### 4.3 Approved third-party crates
+
+| Crate | Where | Notes |
+|---|---|---|
+| `io-uring` `=0.7.17` (and `libc`) | `src/io`, all binaries | Only way to reach the ring; ARMv7 via gated `io_uring_skip_arch_check` (§3.2); startup-only `libc` socket calls |
+| `coordinode-lsm-tree` | `src/storage`, `dnxpro` only | Pinned commit (§4.1) |
+| `buffa` | `src/proto` | Binary protobuf only |
+| `hyper` 1.x (`http1`, `server`), `http`, `http-body-util`, `bytes` and their transitive crates (`httparse`, `httpdate`, `itoa`, `pin-project-lite`, `smallvec`, `futures-core`, `atomic-waker`) | `src/api`, `dnxapi` only | No `http2`, no `client`; no `hyper-util` |
+| `tokio` with **only** the `sync` feature (transitive via hyper) | `dnxapi` only | CI check: `cargo tree -e features -i tokio` shows nothing but `sync`; no runtime, net, time or io features |
+| `serde-json-core` 0.7 | `src/api` only, feature `api-json` | HTTP-edge JSON (D-3); typed DTOs only (no dynamic `Value`/`deserialize_any` in the crate); `serde` traits/derive allowed only through this crate in `src/api` |
+| `thiserror` | outside `src/io` | Compile-time derive (D-14) |
+| `hickory-proto` | dev-dependency only | Differential-test oracle |
+
+Forbidden: any tokio runtime or other async runtime (`async-std`, `smol`, `mio`), `hyper-util`, `anyhow`, `tracing`/`log`, the full `serde_json` crate, `clap`. `serde` itself may appear only as the trait surface of `serde-json-core` inside `src/api` (feature `api-json`). Every addition needs a decision record (size, license, ARM32 support, maintenance) and a clean `cargo deny` run.
 
 ---
 
@@ -331,7 +367,7 @@ The flow, as specified:
 
 1. A client sends a DNS query to `dnxpro`.
 2. `dnxpro` checks the **admin read cache**. If the name falls under a registered admin zone and a matching record exists, it answers from it. (About 100 zones, about 10 records each; the entire dataset is resident.)
-3. If no record is found, the query goes to the **upstream DNS service** (a dnsmasq-class resolver with its own caching and resolving) and the reply is returned to the client. `dnxpro` stores nothing from it.
+3. If no record is found, the query goes to the **upstream DNS service** (a conventional upstream resolver with its own caching and resolving) and the reply is returned to the client. `dnxpro` stores nothing from it.
 4. A **rules engine**, developed later, will be able to pre-process and post-process the query and rewrite the result. v1 provides the hook points only.
 
 Detailed steps on the reactor:
@@ -361,6 +397,7 @@ src/api     -> depends on: src/io (ring, TCP server, ctl client), src/proto
 - `src/io` must not import `storage`, `core`, `tool` or `api`. `src/storage` must not import `core`, `tool` or `api`.
 - `src/core` reaches the network and clock **only** through `src/io` traits (`Reactor`, `UdpSocket`, `TcpListener`, `Timer`) and reaches **the database only** through `src/storage` (the `StorageApi` trait); read-only input files (config, hosts, resolv, root hints) are read through `src/io` file ops. `src/storage` reaches the disk **only** through its `FileOps` trait, implemented over `src/io` ring file operations. Core is therefore testable on a deterministic mock reactor plus the in-memory `MemStorage`.
 - Only `src/storage` may depend on `coordinode-lsm-tree`; CI fails if any other module imports it.
+- Only `src/io` may depend on the `io-uring` crate; only `src/api` may depend on `hyper`, `http-body-util` and `bytes`. CI inspects `cargo tree`: `hyper` must be absent from `dnxpro` and `dnxtool`, and `tokio` may appear only with the `sync` feature.
 - `src/tool` and `src/api` must never link the LSM or any `src/storage` or `src/core` module. The feature flags in §4.2 enforce this at compile time; CI runs `cargo tree` per binary and fails if `coordinode-lsm-tree` appears in `dnxtool`/`dnxapi`.
 - A Rust note: a crate-root module named `core` shadows the extern `core` crate for bare paths in `lib.rs`. Use `::core::…` there, keep `#![deny(unused_qualifications)]`, and let rustc/clippy in CI confirm there are no ambiguity errors (Phase 1 scaffolding task).
 
@@ -390,9 +427,9 @@ dnxpro/
 │   │
 │   ├── io/                     # >>> io_uring + unix control socket <<<
 │   │   ├── mod.rs
-│   │   ├── sys.rs              # raw syscalls: io_uring_setup/enter/register, mmap rings
-│   │   ├── ring.rs             # SQ/CQ management, submit batching, user_data tagging
-│   │   ├── probe.rs            # IORING_REGISTER_PROBE, tier A/B detection
+│   │   ├── exec.rs             # single-threaded task executor (task slab, wakers) driven by the reactor loop; used only by src/api
+│   │   ├── ring.rs             # wrapper over the io-uring crate: SQ/CQ batching, user_data tagging (kind|generation|slot), the one place SQEs are pushed
+│   │   ├── probe.rs            # register::Probe, tier A/B detection
 │   │   ├── reactor.rs          # event loop, op table, cancellation, shutdown
 │   │   ├── op.rs               # typed ops: recvmsg, sendmsg, accept, connect, read, write, fsync, timeout…
 │   │   ├── buf.rs              # buffer pools, fixed/provided buffers, lifetime guards
@@ -411,11 +448,11 @@ dnxpro/
 │   │
 │   ├── core/                   # >>> service core (the DNS server) <<<
 │   │   ├── mod.rs              # run(): startup order, shutdown
-│   │   ├── config/             # TOML load, validation, dnsmasq import map, reload diff
+│   │   ├── config/             # TOML load, validation, legacy-config import map, reload diff
 │   │   ├── codec.rs            # DNS wire codec: message parse/serialize, names, compression, EDNS
 │   │   ├── server/             # listeners, admission, ACL, rate limit, query slab/state machine
 │   │   ├── resolver/
-│   │   │   ├── forward.rs      # dnsmasq-style upstream selection, failover, health
+│   │   │   ├── forward.rs      # upstream selection, failover, health
 │   │   │   ├── iterative.rs    # (on hold, D-19; not built in v1)
 │   │   │   ├── upstream.rs     # socket pool, txid/port randomization, 0x20, bailiwick
 │   │   │   └── coalesce.rs     # optional in-flight merging (D-18); retains nothing after the reply
@@ -458,16 +495,15 @@ dnxpro/
 │   │   ├── args.rs             # hand-written argv parser (no clap; size)
 │   │   ├── cmd/                # status, stats, cache, record, rule, upstream, zone, import, storage, query, config
 │   │   ├── render.rs           # table/plain/protobuf-text output
-│   │   └── import_dnsmasq.rs   # offline dnsmasq.conf -> dnxpro.toml converter
 │   │
 │   └── api/                    # >>> dnxapi HTTP REST core <<<
 │       ├── mod.rs              # run(): server startup
-│       ├── http/               # HTTP/1.1 parser glue, request/response, keep-alive, limits
+│       ├── http/               # hyper http1 server glue: hyper::rt Read/Write/Timer adapters over io_uring, service wiring, limits
 │       ├── router.rs           # path templates -> handlers
 │       ├── auth.rs             # bearer tokens, constant-time compare, scopes
 │       ├── handlers/           # status, records, rules, upstreams, cache, zones, config, query
 │       ├── dto.rs              # HTTP DTO <-> control-protocol mapping
-│       ├── json.rs             # minimal JSON codec (feature api-json)
+│       ├── json.rs             # JSON codec via serde-json-core (feature api-json)
 │       └── problem.rs          # RFC 9457 problem+json errors
 │
 ├── tests/
@@ -485,9 +521,16 @@ dnxpro/
 │   ├── memory_bounds.rs
 │   ├── control_protocol.rs
 │   └── api_contract.rs
-├── fuzz/                       # cargo-fuzz targets: wire parser, rewrite, frame, http
+├── fuzz/                       # cargo-fuzz targets: wire codec, zone reader, control frame, api router, json (HTTP parsing is hyper's)
 ├── tools/
 │   └── dataset_generator/      # bigger-than-RAM record/rule/blocklist generator
+├── .cargo/config.toml          # ARMv7 musl linker + --cfg io_uring_skip_arch_check (ABI-check gated, §3.2)
+├── scripts/
+│   ├── bootstrap-arm-musl.sh     # pinned musl.cc ARMv7 toolchain (§15.2)
+│   ├── arm-release.sh            # ABI check, then cargo build for the ARM target
+│   ├── check-io-uring-abi.sh     # io_uring ABI equivalence check for the pinned crate (§3.2)
+│   ├── compare-io-uring-bindings.py
+│   └── check-static-arm.sh       # ELF32 ARM, no INTERP/NEEDED, binary-size record
 ├── buildroot/
 │   ├── overlay/
 │   └── init.d/                 # S40dnxpro, S41dnxapi
@@ -499,7 +542,7 @@ dnxpro/
     ├── rewrite-rules.md
     ├── control-protocol.md
     ├── openapi.yaml
-    ├── dnsmasq-compat.md
+    ├── legacy-compat.md
     ├── nand-layout-migration.md
     ├── buildroot.md
     ├── recovery-runbook.md
@@ -519,20 +562,20 @@ The five mandated source directories (`src/io`, `src/storage`, `src/core`, `src/
 
 ### 7.2 Ring and reactor
 
-- One `Ring` per thread that does I/O (network ring, storage ring). Each ring is single-owner; no cross-thread submission.
+- One `Ring` per thread that does I/O (network ring, storage ring), built on the `io-uring` crate (`IoUring`, `Builder`, `Submitter`, `opcode::*`). Each ring is single-owner; no cross-thread submission. `src/io` adds what the crate does not: `user_data` tagging, generation checks, owned-buffer slabs, cancellation bookkeeping, timers and the executor.
 - Submissions are batched: operations are queued in the SQ and flushed with one `io_uring_enter` per loop iteration, which also waits for at least one completion.
 - Every operation carries a 64-bit `user_data` that encodes `(kind:8 | generation:24 | slot:32)`. The generation counter prevents a late completion from being delivered to a recycled slot.
 - **Buffer ownership rule:** a buffer submitted to the kernel is owned by the ring until its completion (CQE) is reaped, *including after cancellation*. Buffers are never freed, moved or reused on cancel; they return to the pool only on the CQE. This is the central memory-safety invariant of the layer and is covered by tests (cancel storms, shutdown with ops in flight) and Miri-style review of every `unsafe` block.
-- `unsafe` is confined to `sys.rs`, `ring.rs` (ring mapping, SQE/CQE access) and `buf.rs`. Every `unsafe` block carries a safety comment and is listed in `docs/io-uring.md`.
+- `unsafe` is confined to `ring.rs` (the single place SQEs are pushed, with their buffer and lifetime guarantees) and `buf.rs` (arena allocation and registration). The `io-uring` crate's internals are third-party code; no raw `io_uring_*` syscall appears anywhere in dnxpro. Every `unsafe` block carries a safety comment and is listed in `docs/io-uring.md`.
 - CQ overflow handling: if `IORING_FEAT_NODROP` is present, drain and continue; otherwise size the CQ at 2× SQ, and treat an overflow counter increase as a fatal diagnostic in tests.
 - Timeouts: `TIMEOUT` for timers, `LINK_TIMEOUT` for per-op deadlines (upstream queries, connection idle, control-socket idle). A hashed timer wheel on top of a single re-armed `TIMEOUT` is used when more than ~64 timers are live.
 
 ### 7.3 Capability probing and fallback
 
-At startup `probe.rs` calls `IORING_REGISTER_PROBE`, records supported opcodes and features, and selects Tier A or B (§3.2). Behavior:
+At startup `probe.rs` calls `Submitter::register_probe` (`io_uring::register::Probe`), records supported opcodes and features, and selects Tier A or B (§3.2). Behavior:
 
 - Required Tier-A opcodes missing → **fail startup** with a diagnostic listing the missing opcodes and kernel version. There is no epoll fallback in production builds.
-- Tier B features present → enable multishot accept/recv and buffer rings behind a runtime switch; the Tier A code path stays the tested default and must remain correct.
+- The probe also runs a loopback exchange through the ring (`RECVMSG`/`SENDMSG` with `IP_PKTINFO` ancillary data verified on receipt) and fails startup if it does not complete — an incapable kernel must never leave a bound-but-deaf server. Tier B features present → enable multishot accept/recv and buffer rings behind a runtime switch; the Tier A code path stays the tested default and must remain correct.
 - The probe result is part of `dnxtool status` output.
 
 ### 7.4 Network I/O
@@ -594,18 +637,14 @@ All ring errors map to a typed `IoError { op, errno, user_data_kind }`. `-EINTR`
 - Query refusal/error policy: configurable `domain-needed` (refuse unqualified names), `bogus-priv` (do not forward reverse lookups for private ranges), and class ≠ IN refusal.
 - Query log: optional, off by default, kept in a **bounded RAM ring** and exposed through the control protocol. **Never written to UBIFS by default** (NAND wear).
 
-### 8.3 Forwarder (`core/resolver/forward.rs`) — dnsmasq-style upstream semantics
+### 8.3 Forwarder (`core/resolver/forward.rs`) — upstream selection semantics
 
-Upstream selection is modeled on dnsmasq so existing operators have predictable behavior:
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:803177ca6aa357921a4672ee559c6fa6bbec288bfdf2f022947b9e9f1614a8b8 -->
+Upstream selection follows conventional forwarding-resolver behavior so operators have predictable behavior:
 
 | Concept | dnxpro behavior |
 |---|---|
 | Global upstreams | Ordered list; default **try in order with failover**, or **all-servers** (query all, first valid wins), or **strict-order** (never reorder) |
-| Per-domain upstreams | `server=/example.lan/10.0.0.1` equivalent; longest matching suffix wins; `/domain/` with no address means "local only, never forward" (dnsmasq `local=`) |
+| Per-domain upstreams | `server=/example.lan/10.0.0.1` equivalent; longest matching suffix wins; `/domain/` with no address means "local only, never forward" |
 | Source binding | Optional per-upstream source address / interface |
 | Ports | `ip#port` syntax supported |
 | Health | Per-upstream moving window of timeouts/SERVFAILs; unhealthy upstreams are demoted with exponential back-off and periodically probed (probe is a real, rate-limited query) |
@@ -614,18 +653,10 @@ Upstream selection is modeled on dnsmasq so existing operators have predictable 
 | Truncation | On TC=1 from an upstream over UDP, retry over TCP (pooled slot) |
 | resolv.conf-style import | Optional `resolv_file` read at start/reload, with change detection by `statx` mtime on a timer |
 | EDNS | Forward client EDNS with clamped payload size; add/remove OPT as configured; optionally `edns-client-subnet` is **off** and not implemented in v1 |
-| Rebind protection | **Not supported** in v1. `stop_dns_rebind` and exceptions require the deferred rewrite engine. |
-| Bogus NXDOMAIN and AAAA filtering | **Not supported** in v1. Any accepted settings have no effect until the rewrite engine ships. |
+| Rebind protection | `stop_dns_rebind` = post-rewrite rule dropping upstream answers containing RFC 1918/loopback/link-local addresses (domain allow-list exceptions) |
+| Bogus NXDOMAIN | Upstream answers whose A/AAAA match a configured address list are converted to NXDOMAIN |
 
-<!-- /coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:e64d67744c63556460c16cf1051a72f36f9dd77327bfe272375b4f839c2c5cb8 -->
-
-The POST actions above are deferred under D-21. V1 exposes hook points only.
-
-<!-- /coderabbit-ai-generated:v1 -->
+All of the above are expressible as configuration plus built-in rule templates compiled into the rewrite engine, so there is one mechanism, not two.
 
 ### 8.4 Upstream security hardening (`core/resolver/upstream.rs`)
 
@@ -641,7 +672,7 @@ Not part of v1. Walking from the root without retaining anything costs at least 
 
 ### 8.6 Read cache for admin-managed records (`core/cache`)
 
-**Policy.** Only data that originates in the admin-managed database is read-cached. **Answers from upstream (internet) resolvers are never cached**: no positive, negative or stale entries, no prefetch, no persistence, and none of the dnsmasq `cache-size`/`min-cache-ttl`/`max-cache-ttl`/`neg-ttl` behaviors. The upstream dnsmasq performs the caching for internet names. Upstream TTLs pass through to the client unchanged.
+**Policy.** Only data that originates in the admin-managed database is read-cached. **Answers from upstream (internet) resolvers are never cached**: no positive, negative or stale entries, no prefetch, no persistence, and no cache sizing, TTL clamping, or negative-caching behaviour of its own. The upstream performs the caching for internet names. Upstream TTLs pass through to the client unchanged.
 
 **v1 design: the read cache is the whole admin dataset.** With about 100 zones and about 10 records each, the admin record index holds every record in RAM, so there is no eviction and no miss path to disk. It is built at startup by loading the store through the ring, and rebuilt and swapped atomically on each commit generation (the storage worker builds the new index and hands it to the reactor; the reactor swaps a pointer between queries). The index is a compact sorted array keyed by the §9.4 key, plus a small zone table for longest-suffix matching, so the hot data is a few hundred KiB that is cheap to keep warm.
 
@@ -665,7 +696,7 @@ Three sources, evaluated in this order:
 2. **Admin zones and records** (about 100 zones × 10 records): served from the RAM admin record index (§8.6), loaded at startup from the store. Hosts files and `address` entries are merged into the same index at load. Authoritative-style answers (AA set, correct CNAME handling) for names that match; a miss is forwarded upstream unless the zone is flagged `authoritative` (D-22).
 3. *(Deferred with the rules engine.)* Blocklists via the rewrite engine's large-set path (§10.4).
 
-Reverse (PTR) synthesis for hosts entries is supported. `local_ttl` and `auth_ttl` mirror dnsmasq semantics.
+Reverse (PTR) synthesis for hosts entries is supported. `local_ttl` and `auth_ttl` follow conventional local-data semantics.
 
 ### 8.8 Startup order (`dnxpro`)
 
@@ -918,6 +949,8 @@ What this says: a hit costs well under a microsecond with no syscall; a miss cos
 
 #### 9.7.7 Prototype and next steps
 
+The prototype carries its own ~300-line raw ring so it could be measured in isolation. If the scale-up path is ever built, that ring is replaced by the `io-uring` crate wrapper in `src/io` (D-1).
+
 The prototype implements: format v1, builder, CRC-checked reader, pinned arena with `READ_FIXED`, registered file, coalescing, CLOCK eviction, deferral under slot exhaustion, and 5 integration tests (round trip, absent keys, concurrent coalescing with eviction, corruption detection, builder validation). **Not yet implemented:** overflow runs, `seek`/prefix lookup (needed for NODATA vs NXDOMAIN and ancestor/wildcard probes: one extra leaf read when the name spans a leaf boundary), borrowing the reactor's ring instead of a private one, generation swap, overlay merge, startup reads through `FileOps`, and `IORING_OP_OPENAT`.
 
 ---
@@ -1030,7 +1063,7 @@ Field-number rules are the same as for storage: never reused, compatible additio
 
 ### 10.5 Verification
 
-Table-driven semantic tests (each rule kind, ordering, ties, stop, limits, DNSSEC strip), property tests (re-serialized messages always parse; counts consistent; compression valid), fuzzing of rule application on random messages, and an equivalence suite proving the built-in templates reproduce dnsmasq `address=`, `bogus-nxdomain`, `stop-dns-rebind`, `min-cache-ttl`/`max-cache-ttl` and `filter-AAAA` behaviors.
+Table-driven semantic tests (each rule kind, ordering, ties, stop, limits, DNSSEC strip), property tests (re-serialized messages always parse; counts consistent; compression valid), fuzzing of rule application on random messages, and an equivalence suite proving the built-in templates reproduce the legacy behaviours mapped in §13.2 (address overrides, bogus-answer filtering, rebind protection, TTL handling, AAAA filtering).
 
 ---
 
@@ -1096,7 +1129,6 @@ Hand-written argv parser (no `clap`, saving ~hundreds of KiB). Global flags: `--
 | `dnxtool config {show,reload,check <file>}` | Effective sanitized config; reload; offline validation |
 | `dnxtool storage {status,flush,compact,verify,export,import}` | LSM state, forced flush, compaction trigger, integrity check, backup dump/restore |
 | `dnxtool log {level,tail}` | Adjust level; fetch RAM log ring |
-| `dnxtool import-dnsmasq <dnsmasq.conf> [-o dnxpro.toml]` | **Offline** converter; reports unsupported options explicitly (§13.2) |
 | `dnxtool shutdown` | Orderly stop (admin role) |
 
 Exit codes: 0 success, 1 usage, 2 server-reported error (code printed), 3 connection/permission failure, 4 timeout. Output never prints secrets; record content is shown only to `read`-role users where policy allows.
@@ -1111,9 +1143,16 @@ Exit codes: 0 success, 1 usage, 2 server-reported error (code printed), 3 connec
 
 ### 12.2 Server design
 
-- Same `src/io` reactor and rings as the rest of the project: `ACCEPT`, `RECV`/`SEND`, `LINK_TIMEOUT` for header/body/idle deadlines. No threads beyond the reactor.
-- HTTP/1.1 only (keep-alive, `Content-Length` bodies; chunked request bodies rejected in v1; no HTTP/2, no WebSocket).
-- Hard limits: 16 connections, 16 KiB header+body per request (bulk import uses the control-protocol streaming path via a dedicated endpoint with a larger, still bounded, body cap and `Content-Length` required), 10 s header timeout, 30 s idle timeout, response cap 256 KiB.
+`dnxapi` serves HTTP with **hyper 1.x** (`http1` + `server` features) on the project's own io_uring reactor. There is **no tokio runtime**.
+
+- **Execution:** each accepted connection runs hyper's `http1::Builder::serve_connection` as a task on the single-threaded executor in `src/io/exec.rs`, polled from the reactor loop. No threads beyond the reactor.
+- **I/O adapter:** the connection handle implements `hyper::rt::Read` and `hyper::rt::Write`. A future can be dropped while a ring operation is in flight, so **buffers never live in the future**: each connection's read and write buffers and in-flight op ids live in a reactor slab. `poll_read` copies from the connection's read buffer or submits a `RECV` into it and returns `Pending`; `poll_write` copies into the write buffer and submits `SEND`. Dropping the handle submits `ASYNC_CANCEL`, and the slab entry is freed only when the last CQE is reaped (the §7.2 ownership rule).
+- **Timers:** a `hyper::rt::Timer` implementation backed by ring `TIMEOUT` ops provides the header-read, idle and request deadlines.
+- **Builder settings:** `http1` only; `keep_alive(true)`; `max_buf_size` 16 KiB; bounded `max_headers`; `header_read_timeout` 10 s; `half_close` off; no HTTP/2, no upgrades, no WebSocket.
+- **Bodies:** request bodies are read through `http_body_util::Limited` (16 KiB; a future bulk-import endpoint gets a larger, still bounded cap) and require `Content-Length`; chunked request bodies are rejected with 411. Responses are `Full<Bytes>` with a 256 KiB cap.
+- **Limits:** 16 concurrent connections (the accept path stops posting `ACCEPT` at the cap), 30 s idle timeout.
+- **Router, auth and handlers** stay in `src/api`: a tiny path-template router, no HTTP framework. Handlers are `async fn`s that await control-protocol futures on the same executor and must be cancel-safe (kernel-owned buffers live in the slab, never on a future's stack).
+- **What hyper replaces:** our own HTTP parsing, keep-alive handling, `Date`/`HEAD`/`Expect: 100-continue` behavior and the HTTP-parser fuzz target; HTTP parsing is fuzzed upstream, and our fuzz targets cover the router and the JSON codec.
 - Binds by default to `127.0.0.1:8080`; any non-loopback bind requires an explicit config flag and a configured token.
 
 ### 12.3 Authentication and authorization
@@ -1148,9 +1187,9 @@ Errors use **RFC 9457 `application/problem+json`** with the stable control-proto
 
 ### 12.5 Content types and the JSON decision
 
-- `application/json` at the HTTP edge only, via the minimal codec in `api/json.rs` behind feature `api-json` (decision D-3). It never reaches storage, config or the control protocol.
+- `application/json` at the HTTP edge only, via **`serde-json-core`** (https://github.com/rust-embedded-community/serde-json-core) in `api/json.rs` behind feature `api-json` (decision D-3). Requests deserialize into typed DTOs with `from_slice_escaped` (the crate has no dynamic `Value` and no `deserialize_any`, so handlers define DTO structs per endpoint — a string-or-number field such as a query `type` is parsed by trying the string DTO then the numeric DTO); responses are built as bounded `Value`s and serialized with `to_slice` into a growing, capped buffer. The full `serde_json` crate is not used. It never reaches storage, config or the control protocol.
 - `application/x-protobuf` is also accepted/produced (same Buffa types as the control protocol) so tooling that wants zero JSON can have it. Building `dnxapi` without `api-json` yields a protobuf-only API.
-- JSON codec hardening: depth limit, string/number length limits, no floats needed, duplicate-key rejection, fuzzed.
+- JSON codec hardening (in `api/json.rs`, on top of `serde-json-core`, whose integers parse directly into the requested integer type so u64 counters survive without a float detour): nesting-depth limit (pre-scan, string-aware), string-token length limit, no floats into integer DTO fields, duplicate-key rejection (derived `Deserialize`), trailing-data rejection, fuzzed.
 
 ### 12.6 TLS and exposure
 
@@ -1193,7 +1232,7 @@ servers = ["10.0.0.1"]
 
 [[forward.domain]]
 suffix = "lan"
-local_only = true                  # dnsmasq local=/lan/
+local_only = true                  # legacy local-only zone
 
 [admin_index]                    # the entire admin dataset in RAM; upstream answers are never cached
 ram_bytes = 2097152             # startup fails if the dataset exceeds this (scale-up path, D-15)
@@ -1259,13 +1298,11 @@ ring_bytes = 65536                  # RAM ring; no log files on NAND
 
 This is a **dnxpro configuration contract**, not a claim the engine accepts these exact fields natively. Every field is mapped to code, and startup fails if a required limit cannot be enforced.
 
-### 13.2 dnsmasq compatibility map (`docs/dnsmasq-compat.md`)
+### 13.2 Legacy resolver compatibility map (`docs/legacy-compat.md`) — documentation only
 
-<!-- coderabbit-ai-generated:v1 -->
+This table is a **reference mapping for documentation and tests only**. Legacy option names appear here (and in `docs/legacy-compat.md`) solely so the correspondence can be reviewed; they are never reused as dnxpro config keys, variable names, protocol fields, or identifiers. dnxpro's own terms are the generic ones in the middle column.
 
-<!-- coderabbit-ai-generated-section:v1:f341ab894f93f99fcf87b77311f5e567651505493fccaa497ea6a1da59580e0c -->
-
-| dnsmasq option | dnxpro | Status |
+| Legacy resolver option (reference only) | dnxpro | Status |
 |---|---|---|
 | `server=`, `server=/dom/ip` | `forward.upstreams`, `[[forward.domain]]` | Supported |
 | `local=/dom/` | `local_only = true` | Supported |
@@ -1277,9 +1314,9 @@ This is a **dnxpro configuration contract**, not a claim the engine accepts thes
 | `min-cache-ttl`, `max-cache-ttl` | none; use a rewrite `CLAMP_TTL` rule to alter TTLs seen by clients | **Not supported** by design |
 | `neg-ttl`, `no-negcache` | none (nothing from upstream is cached) | **Not supported** by design |
 | `local-ttl`, `auth-ttl` | `local.*_ttl` | Supported |
-| `bogus-nxdomain` | POST `BOGUS_TO_NXDOMAIN` | **Not supported** in v1; accepted settings have no effect until the rewrite engine ships |
-| `stop-dns-rebind`, `rebind-domain-ok` | POST `REBIND_PROTECT` + exceptions | **Not supported** in v1; accepted settings have no effect until the rewrite engine ships |
-| `filter-AAAA` (dnsmasq 2.8x+ builds) | POST `FILTER_AAAA` | **Not supported** in v1; accepted settings have no effect until the rewrite engine ships |
+| `bogus-nxdomain` | POST `BOGUS_TO_NXDOMAIN` | Supported |
+| `stop-dns-rebind`, `rebind-domain-ok` | POST `REBIND_PROTECT` + exceptions | Supported |
+| `filter-AAAA` (some builds only) | POST `FILTER_AAAA` | Supported |
 | `domain-needed`, `bogus-priv` | `server.*` | Supported |
 | `listen-address`, `interface`, `bind-interfaces` | `server.listen`, bind-device | Supported |
 | `port`, `edns-packet-max` | `server.listen`, `edns_udp_max` | Supported |
@@ -1287,9 +1324,7 @@ This is a **dnxpro configuration contract**, not a claim the engine accepts thes
 | `dnssec*`, `ipset=`, `nftset=`, `conntrack`, `ptr-record` variants | — | Not in v1; importer lists each line explicitly |
 | `log-queries`, `log-facility` | `[log]` RAM ring | Different by design (NAND) |
 
-<!-- /coderabbit-ai-generated:v1 -->
-
-`dnxtool import-dnsmasq` never guesses: unsupported lines are emitted as comments with the reason, and the exit code is non-zero if any were found unless `--lenient`.
+There is no legacy-config importer in any binary: operators translate settings by hand using this mapping, and the daemon never parses legacy configuration.
 
 ---
 
@@ -1356,20 +1391,19 @@ mount      -> UBIFS for rootfs and persist
 
 - Start from the exact Luckfox Pico Max SPI NAND Buildroot board configuration.
 - Preserve camera/NPU/memory settings unless measured need and integration approval say otherwise.
-- Enable `CONFIG_IO_URING`, MTD SPI NAND, UBI, UBIFS and UNIX sockets; verify the built `.config`.
+- The stock firmware on this board class ships `CONFIG_IO_URING=y` with the §3.2 Tier A opcode subset working (§3.2); still verify the built `.config` for the exact image (MTD SPI NAND, UBI, UBIFS, UNIX, INET/IPV6) and record SDK/kernel identity in Phase 0 — never assume a different image matches.
 - Development image includes MTD utilities (`ubinfo`, `ubiattach`, `ubidetach`, `ubimkvol`, `ubinize`, `mkfs.ubifs`, `nanddump`) plus `strace`; production may omit them.
 - Deploy via the SDK's supported rootfs overlay; never hand-edit generated output directories.
-- **Replace dnsmasq in the image**: disable/remove the vendor dnsmasq service if present; dnxpro takes over :53. Document rollback to dnsmasq in the runbook.
+- **Replace any vendor resolver service in the image**: disable/remove it if present; dnxpro takes over :53. Document rollback to the vendor resolver in the runbook. dnxpro never links, embeds, or invokes that vendor resolver (governing rule 8).
 
-### 15.2 Rust target and ABI
+### 15.2 Rust target and ABI (resolved: static musl)
 
-Select the target only after checking the Buildroot toolchain's ABI and libc:
+The target is **`armv7-unknown-linux-musleabihf`**, statically linked (musl), selected because this exact target/toolchain combination is proven in production on this board/kernel class:
 
-- Prefer a statically linked ARM musl build if all dependencies support it and it runs on the board's kernel.
-- Otherwise use a Rust target and cross-linker matching the exact Buildroot uClibc/glibc toolchain; never assume a dynamic musl/glibc binary runs on a uClibc rootfs.
-- Verify with `file` and `readelf -l`; test on the exact firmware.
-- No C/C++ database library and no target-side `liburing`. Protobuf codegen runs on the host; commit generated sources or pin the generator for reproducibility.
-- Record binary sizes per release (`dnxpro`, `dnxtool`, `dnxapi`) and fail CI on a configurable growth threshold.
+- Toolchain: the pinned musl.cc ARMv7-A cross GCC (11.2.1 archive, SHA-256 verified in `scripts/bootstrap-arm-musl.sh`, installed under `~/opt/armv7l-linux-musleabihf-cross`); `.cargo/config.toml` sets it as the linker with `-C target-feature=+crt-static` (§4.2). No Buildroot-libc ABI matching is needed: the binaries carry no `INTERP` and no `NEEDED` entries.
+- Build entry point: `scripts/arm-release.sh` (runs the io_uring ABI check, §3.2, then `cargo build --release --target armv7-unknown-linux-musleabihf`). No C/C++ database library and no target-side `liburing`. Protobuf codegen runs on the host; commit generated sources or pin the generator for reproducibility.
+- Verification: `scripts/check-static-arm.sh` requires ELF32 ARM with no dynamic interpreter and no shared-library dependencies for every release binary, and records stripped sizes per release (reference class ≈1.1 MiB per binary). CI fails on a configurable growth threshold over the §3.4 budget. ARM test binaries also cross-compile (`cargo test --no-run --target armv7-unknown-linux-musleabihf`); running them needs an emulator or the board — host tests remain the CI default.
+- Open item carried into Phase 1: the Coordinode `io-uring-raw` backend must cross-compile and run under this musl target (its raw ring layer gets the same ABI scrutiny as §3.2 if it touches kernel structs). If it cannot, that is a Phase 1 blocker to resolve by patching the backend — never by switching libc or adding a fallback filesystem.
 
 ### 15.3 Services and privilege
 
@@ -1425,10 +1459,6 @@ Never expose sensitive record content in diagnostics; use sanitized names or has
 
 ## 18. Security model
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:e574667528eed9f9fba9f0933ef1c023826e8f2597e82b6078532a8187620968 -->
-
 | Threat | Control |
 |---|---|
 | Open resolver abuse / amplification | Default ACL = private ranges only; EDNS size cap 1232; response rate limiting; `ANY` handling policy (minimal response) |
@@ -1438,12 +1468,10 @@ Never expose sensitive record content in diagnostics; use sanitized names or has
 | Control-socket abuse | Filesystem permissions + `SO_PEERCRED` roles, frame/size/rate limits, max connections |
 | API abuse | Loopback default, bearer tokens (hashed), scopes, per-token rate limit, hard HTTP limits, no chunked bodies, fuzzed parser |
 | Rewrite misuse | Immutable config-sourced rules, audit counters, `rule test` dry-run, loop/work limits |
-| DNS rebinding of local services | **Not supported** in v1; protection and exceptions require the deferred rewrite engine. |
+| DNS rebinding of local services | Built-in rebind-protection action with allow-list exceptions |
 | Local data tampering | Admin-role gating, engine checksums, no automatic destructive repair |
 | Supply chain | Pinned commits/lockfile, `cargo audit/deny`, SBOM |
 | Privilege | Bind then drop privileges, `no_new_privs`, seccomp allowlist |
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 The documented limit: without DNSSEC validation (v1), dnxpro does not defend end-clients against a compromised upstream; operators needing that must use a validating upstream or wait for D-6.
 
@@ -1453,16 +1481,16 @@ The documented limit: without DNSSEC validation (v1), dnxpro does not defend end
 
 | Area | Test | Pass condition |
 |---|---|---|
-| ARM32 | Cross-build raw backend and all three binaries | Exact-target builds; no unsupported arch binding path; `cargo tree` shows no LSM in tool/api |
+| ARM32 | Cross-build raw backend and all three binaries (static musl) | Exact-target builds; `scripts/check-io-uring-abi.sh` passes for the pinned `io-uring` version and `scripts/check-static-arm.sh` verifies ELF32/no `INTERP`/`NEEDED`; `cargo tree` shows no LSM in tool/api |
 | io_uring | Probe + setup/read/write/fsync + sockets on device | Tier A satisfied; all ops complete; no standard-FS fallback |
 | io_uring-only | Syscall allowlist gate (§3.3) on host and device | Zero trapped syscalls after readiness, all three binaries |
 | Buffer safety | Cancel storms, shutdown with in-flight ops | No use-after-free; buffers released only on CQE; clean ASan/Miri-style runs where applicable |
 | Wire codec | Round-trip, differential vs `hickory-proto`, fuzz | No crashes, matching semantic parse, bounded work |
 | Listeners | UDP/TCP v4/v6, EDNS sizes, TC→TCP | Correct responses; TC set per size rules; TCP pipelining bounded |
-| Forwarder | Failover, strict-order, all-servers, per-domain, health demotion/recovery | Matches `docs/dnsmasq-compat.md` behavior tests |
+| Forwarder | Failover, strict-order, all-servers, per-domain, health demotion/recovery | Matches `docs/legacy-compat.md` behavior tests |
 | Upstream hardening | Spoofed/late/mismatched replies | Dropped and counted; no client is answered with it |
 | Admin read cache | Generation invalidation, byte cap, CLOCK eviction, negative results under admin zones; **forward N queries, then assert zero upstream-derived entries** in cache, arena and data directory | Cap never exceeded; stale generation never served; upstream data never retained |
-| Rewrite | Every action, ordering, stop, limits, DNSSEC strip, equivalence with dnsmasq options | Deterministic, documented outputs; always-valid messages |
+| Rewrite | Every action, ordering, stop, limits, DNSSEC strip, equivalence with the legacy behaviours in §13.2 | Deterministic, documented outputs; always-valid messages |
 | Storage API | `MemStorage` vs real engine parity script; deadline, budget and backpressure behavior | Identical results and ordering; `Busy`/`DeadlineExceeded` returned instead of unbounded queuing |
 | File ops | `FileOps` on UBIFS via ring; segment reuse without rename/unlink; free-space reader and stop-write threshold | All ops through the ring; segments reused; writes rejected below threshold while reads continue |
 | Zone read path (scale-up, D-15) | Round trip, absent keys, coalescing, eviction under slot exhaustion, corruption (leaf, fence, header), builder validation | Prototype suite green on host and target; corrupt data never served |
@@ -1477,7 +1505,7 @@ The documented limit: without DNSSEC validation (v1), dnxpro does not defend end
 | Content policy | Scripted workload key scan and data-dir listing | Only allowlisted namespaces; no `wal/` or log files; no cache or counter keys |
 | Rule durability (deferred) | Crash between rule change and generation bump | Impossible (one atomic batch and one flush); verified by fault injection |
 | Store and RAM index | Expected dataset (~1,000 records) and 10× envelope (10,000 records) | Entire dataset resident; RSS and startup load time within budget; commit swaps the index atomically |
-| Query flow | Admin hit; miss under a non-authoritative zone → forwarded to a dnsmasq-class upstream; unknown zone; `authoritative` zone miss | Matches the four-step flow; upstream replies returned unmodified and **not retained** |
+| Query flow | Admin hit; miss under a non-authoritative zone → forwarded to a conventional upstream; unknown zone; `authoritative` zone miss | Matches the four-step flow; upstream replies returned unmodified and **not retained** |
 | Blocklist (deferred) | 200k-domain set import and query | Import bounded; query latency and RSS within targets |
 | Control protocol | Version negotiation, limits, pagination, role enforcement | Contract tests pass; malformed frames rejected before allocation |
 | `dnxtool` | Every command against a live daemon; exit codes | Output/exit code contract met |
@@ -1491,7 +1519,7 @@ The documented limit: without DNSSEC validation (v1), dnxpro does not defend end
 
 **Performance acceptance targets** (to be confirmed or revised by Phase 11 measurements; they are proposals): admin-record answer-cache hit p99 < 2 ms and ≥ 3,000 qps on one Cortex-A7 core; LSM-backed or zone-file lookup p99 < 15 ms on a cold arena; forwarding overhead (dnxpro's own added latency on top of the upstream RTT) < 3 ms; forwarded-query throughput is bounded by `max_inflight` ÷ upstream RTT (64 ÷ 20 ms ≈ 3,200 qps); no query ever blocked on the storage worker beyond its own deadline.
 
-Power-cut tests run on a sacrificial or fully recoverable device only. Compatibility tests compare against a reference `dnsmasq` and `unbound` on the same inputs.
+Power-cut tests run on a sacrificial or fully recoverable device only. Compatibility tests compare observable behaviour against reference resolvers on the same inputs (lab/CI only — never shipped, linked, or invoked by dnxpro).
 
 ---
 
@@ -1504,14 +1532,14 @@ Effort sizes are rough engineer-week estimates for a single experienced Rust/Lin
 **Deliverables:** exact board/SoC/kernel/SDK/NAND identification; MTD map and current UBI map; **kernel version and io_uring opcode probe result** (decides Tier A vs B); core count and `MemAvailable`; full flash backup with tested restore; copies of board config and image scripts; proven USB/serial recovery.
 **Exit:** no layout change before identity and recovery are documented and verified.
 
-### Phase 1 — Repository scaffold and ARM32 io_uring proof of concept (M)
+### Phase 1 — Repository scaffold and ARM32 proof of concept (M)
 
-**Deliverables:** Cargo package with the three bins, feature gating, CI (host + cross), `src/{io,storage,core,tool,api}` skeletons (including the `core` module-name check and the import-direction CI check from §5.4); pinned Coordinode revision; cross-compilation of `std + io-uring-raw`; minimal program that probes the ring, performs UDP echo, TCP accept/echo, unix-socket echo and file create/read/write/fsync/reopen **on UBIFS**; proof that LSM file ops reach the ring; first version of the syscall-allowlist gate.
-**Exit:** ARM32 builds pass; Tier A opcodes verified on target; all demos run through the ring; engine `Fs` sync-vs-async behavior documented (§5.2). If the raw backend fails, patch it before proceeding; never silently fall back.
+**Deliverables:** Cargo package with the three bins, feature gating, CI (host + cross), `src/{io,storage,core,tool,api}` skeletons (including the `core` module-name check and the import-direction CI check from §5.4); pinned Coordinode revision; musl toolchain bootstrap (`scripts/bootstrap-arm-musl.sh`) and static-ELF verification (`scripts/check-static-arm.sh`); cross-compilation of `std`, the `io-uring` crate on ARMv7 via the gated `io_uring_skip_arch_check` with `scripts/check-io-uring-abi.sh` passing for the pinned version, and `io-uring-raw` for the engine backend; a check of whether the engine can share the crate's ABI (D-24); a size and RSS probe of a minimal hyper http1 server on hand-written `hyper::rt` adapters and executor, built for ARMv7 and run on the board (D-23); minimal program that probes the ring (required opcodes + loopback `RECVMSG`/`SENDMSG`/`IP_PKTINFO` exchange + TCP accept/connect echo), performs UDP echo, TCP accept/echo, unix-socket echo and file create/read/write/fsync/reopen **on UBIFS**; proof that LSM file ops reach the ring; first version of the syscall-allowlist gate.
+**Exit:** ARM32 static-musl builds pass (including the `io-uring` crate under the ABI-check gate, the engine's raw backend, and hyper's http1 server if D-23 proceeds); Tier A opcodes verified on target through the crate; all demos run through the ring; binary sizes recorded against §3.4; engine `Fs` sync-vs-async behavior documented (§5.2). If the raw backend fails, patch it before proceeding; never silently fall back. If the `io-uring` crate cannot be made to work on ARMv7, decision D-1 falls back to an own raw ring layer (a working one exists in the zone-read prototype) or, equivalently, vendored bindings — either replacement needs its own gate proof.
 
 ### Phase 2 — `src/io` layer (L)
 
-**Deliverables:** ring, reactor, op wrappers, buffer pools with the ownership invariant, timers, UDP/TCP, unix control server/client/framing, signal/eventfd handling, mock reactor, fault-injection tests, `docs/io-uring.md` with every `unsafe` block justified.
+**Deliverables:** ring wrapper over the `io-uring` crate, reactor, typed op wrappers, single-threaded task executor (`exec.rs`), buffer pools with the ownership invariant, timers, UDP/TCP, unix control server/client/framing, signal/eventfd handling, mock reactor, fault-injection tests, `docs/io-uring.md` with every `unsafe` block justified.
 **Exit:** allowlist gate green for a demo daemon; cancel/shutdown storm tests pass; sustained echo load within CPU/RSS targets on device.
 
 ### Phase 3 — Wire codec (M)
@@ -1521,8 +1549,8 @@ Effort sizes are rough engineer-week estimates for a single experienced Rust/Lin
 
 ### Phase 4 — Forwarding resolver, admin read cache, local hosts (L)
 
-**Deliverables:** listeners, admission/ACL, query slab and state machine, upstream pool with randomization and hardening, failover/health, TC→TCP, optional in-flight coalescing, type-enforced admin read cache (no upstream caching), hosts/address overrides, TOML config with validation and reload, dnsmasq-equivalence behavior tests.
-**Exit:** a dnsmasq replacement for the forwarding/hosts subset (without caching) in a lab network, with the no-upstream-retention test green; RSS and latency targets met on device.
+**Deliverables:** listeners, admission/ACL, query slab and state machine, upstream pool with randomization and hardening, failover/health, TC→TCP, optional in-flight coalescing, type-enforced admin read cache (no upstream caching), hosts/address overrides, TOML config with validation and reload, legacy-equivalence behavior tests.
+**Exit:** a forwarding/hosts resolver (without upstream caching) replacing any vendor resolver in a lab network, with the no-upstream-retention test green; RSS and latency targets met on device.
 
 ### Phase 5 — `src/storage`: schema, key codec, durable store, RAM admin index and file operations (M)
 
@@ -1538,13 +1566,13 @@ Effort sizes are rough engineer-week estimates for a single experienced Rust/Lin
 
 **Status:** deferred by decision. v1 ships only the pre/post hook points; the text below is the retained design for the later work.
 
-**Deliverables:** rule model, hot index + cold sets, PRE/POST executors, re-serialization, DNSSEC-strip behavior, built-in templates matching dnsmasq options, rule changes committed atomically with `rules_generation`, `rule test` dry-run, semantic/property/fuzz suites, `docs/rewrite-rules.md`.
+**Deliverables:** rule model, hot index + cold sets, PRE/POST executors, re-serialization, DNSSEC-strip behavior, built-in templates matching the legacy behaviours in §13.2, rule changes committed atomically with `rules_generation`, `rule test` dry-run, semantic/property/fuzz suites, `docs/rewrite-rules.md`.
 **Exit:** the equivalence suite passes; 200k-domain list within RSS/latency targets; rule changes visible atomically after acknowledgment and after recovery.
 
 ### Phase 8 — Control plane, `dnxtool`, `dnxapi` (L)
 
-**Deliverables:** complete control protocol and server handlers with role enforcement; every `dnxtool` command (including `import-dnsmasq`); `dnxapi` HTTP server, router, auth, handlers, optional JSON, OpenAPI document and contract tests; init scripts and service accounts.
-**Exit:** all commands and endpoints pass contract tests on device; `dnxapi` ≤ 6 MiB RSS under 16 connections; `cargo tree` isolation checks green.
+**Deliverables:** complete control protocol and server handlers with role enforcement; every `dnxtool` command; `dnxapi` on hyper (`http1` + `server`) with the io_uring `hyper::rt` adapters and timer, router, auth, handlers, optional JSON via `serde-json-core`, OpenAPI document and contract tests; init scripts and service accounts.
+**Exit:** all commands and endpoints pass contract tests on device; `dnxapi` ≤ 8 MiB RSS under 16 connections (proposal); `cargo tree` isolation checks green.
 
 ### Phase 9 — UBIFS/UBI unification (M)
 
@@ -1564,7 +1592,7 @@ Effort sizes are rough engineer-week estimates for a single experienced Rust/Lin
 
 ### Phase 12 — Production release (S)
 
-**Deliverables:** versioned Buildroot image and matching binaries; reproducible lockfile and generator lock; release notes and schema/control-protocol compatibility policy; backup/restore and recovery runbooks; firmware rollback image; operator guide including dnsmasq migration.
+**Deliverables:** versioned Buildroot image and matching binaries; reproducible lockfile and generator lock; release notes and schema/control-protocol compatibility policy; backup/restore and recovery runbooks; firmware rollback image; operator guide including legacy-resolver migration.
 **Exit:** clean build from pinned sources is reproducible; board boots after upgrade; storage recovery tests pass; operators can inspect, back up and restore the database without formatting raw NAND.
 
 ### Dependency summary
@@ -1584,6 +1612,10 @@ P0 ──────────────────> P9 (parallel, spare b
 |---|---|---|
 | Luckfox kernel is 5.10-class: limited io_uring opcodes | Blocks "all the way" or forces slow paths | Tier A design (§3.2); probe in Phase 0; no multishot assumption; escalate to a newer kernel only with a separate decision record |
 | ARM32 raw backend does not compile/run | Blocks selected I/O architecture | Phase 1 gate; patch and upstream before proceeding |
+| The `io-uring` crate has no prebuilt ARMv7 bindings (prebuilt: 64-bit targets only) | Compile error, or silent ABI drift after a crate bump | `--cfg io_uring_skip_arch_check` only while `scripts/check-io-uring-abi.sh` passes for the pinned version (C asserts + bindgen comparison; version guard in the script); Phase 1 gate on the board; fallback: vendored bindings or own raw layer (D-1) |
+| hyper needs an executor and an async I/O adapter in a runtime-free design; futures can be dropped with kernel operations in flight | Use-after-free or leaked slots | Buffers owned by the slab, never by futures; `ASYNC_CANCEL` on drop; slot freed only on CQE; cancel-storm tests; hyper confined to `dnxapi` |
+| hyper pulls the `tokio` crate (`sync` feature) and needs a recent rustc | Larger dependency tree, possible MSRV pressure | Accept `tokio` with only `sync`; CI feature check forbids runtime features; `cargo deny`; MSRV starts at 1.87 (§4.2) and is raised only if the Phase 1 hyper probe proves it necessary |
+| `dnxapi` binary size and RSS grow (hyper http1 plus the ring crate: about +176 KB measured on x86-64) | Image size and the 8 MiB RSS target | Measure on ARM32 in Phase 1; `opt-level = "z"`, LTO; `dnxapi` stays optional in the image |
 | Engine `Fs` is synchronous or has its own constraints | Blocks reactor if misused | Dedicated storage thread (§5.2); T0 never touches the engine |
 | Engine file create/delete/rename not available as ring ops on Tier A | Violates "all the way" for the SST lifecycle | D-2: verify `IoUringRawFs` behavior in Phase 1; otherwise a minimal allowlisted exception confined to `storage/engine.rs` |
 | Single Cortex-A7 core | Latency under mixed load | Bounded work per loop iteration; storage thread priority tuning; measured SLOs; compaction throttling |
@@ -1602,10 +1634,10 @@ P0 ──────────────────> P9 (parallel, spare b
 | Buffered UBIFS reads: page-cache double caching and `io-wq` punting | Extra RAM and context switches on one core | Async step with deadline, admin read cache in front, `FADVISE` option, Phase 11 measurement |
 | Scattered hot names defeat a leaf-granular cache | Low arena hit rate (51% in the prototype) | Hot answers live in the value-level admin answer cache; arena is a read buffer pool |
 | Filesystem extents (FIEMAP) and `O_DIRECT` likely unavailable on UBIFS | "Extent-mapped" cannot rely on the filesystem | Application-level extents; verify on the target in Phase 0/1 |
-| JSON at API edge contradicts earlier "no JSON" rule | Scope creep into storage | D-3: feature-gated, edge-only, protobuf alternative, CI check that storage/control builds contain no JSON codepath |
+| JSON at API edge contradicts earlier "no JSON" rule | Scope creep into storage | D-3: `serde-json-core` behind `api-json`, edge-only, protobuf alternative; CI check that storage/control builds contain no JSON codepath (hyper/`serde-json-core` absent from `dnxpro`/`dnxtool` trees) |
 | Over-engineering for about 1,000 records (LSM, compaction thread, zone files, pinned arena) | Complexity, binary size, RSS and failure modes with no benefit at this scale | v1 is a RAM index over a small durable store; zone files and arena are scale-up only (D-15); D-20 spike may remove the LSM |
 | Scope breadth (server + rewrite + API; recursion on hold) | Schedule slip | Phases deliver a usable forwarder first (P4); API (P8) is separable |
-| No upstream caching: every forwarded query pays the upstream RTT and loads the upstream | Higher latency and upstream load than dnsmasq; throughput capped by `max_inflight` ÷ RTT | Documented expectation; local data and `address` records for hot internal names; lowest-RTT upstream selection and `all-servers` mode; optional in-flight coalescing (D-18) |
+| No upstream caching: every forwarded query pays the upstream RTT and loads the upstream | Higher latency and upstream load than a caching resolver; throughput capped by `max_inflight` ÷ RTT | Documented expectation; local data and `address` records for hot internal names; lowest-RTT upstream selection and `all-servers` mode; optional in-flight coalescing (D-18) |
 | Silent corruption/repair | Wrong DNS answers | Checksums, validated recovery, no automatic destructive repair, backup/restore |
 
 ---
@@ -1615,9 +1647,9 @@ P0 ──────────────────> P9 (parallel, spare b
 | ID | Decision | Default proposed | Decide by |
 |---|---|---|---|
 | D-0 | Exact board revision, NAND part number/geometry, SDK commit, flashed partition table, kernel version | Collect | Phase 0 |
-| D-1 | Own raw io_uring layer in `src/io` vs reuse the engine's raw layer as a shared crate | Own thin layer, same ABI approach; revisit if duplication is costly | Phase 1 |
+| D-1 | Ring access in `src/io`: the `io-uring` crate vs an own raw layer | **Use the `io-uring` crate `=0.7.17`** on ARMv7 via `--cfg io_uring_skip_arch_check`, gated by `scripts/check-io-uring-abi.sh` for the pinned version (§3.2); vendored bindings or an own raw layer (the prototype's `ring.rs`) are fallbacks if the gate fails | Phase 1 |
 | D-2 | Engine SST create/delete/rename on Tier A (no WAL files exist) | Verify `IoUringRawFs` handles it through the ring; else a minimal exception inside `engine.rs` only | Phase 1–2 |
-| D-3 | JSON at the `dnxapi` HTTP edge | Allow, feature-gated (`api-json`), protobuf content type also offered | Kickoff |
+| D-3 | JSON at the `dnxapi` HTTP edge | **`serde-json-core` 0.7** behind `api-json` (typed DTOs; no dynamic `Value`/`deserialize_any`; full `serde_json` forbidden), protobuf content type also offered | Kickoff (rev. 4: crate selection recorded) |
 | D-4 | First production dataset: local zones, blocklists, or both (keep namespaces separate) | Local records + blocklists; no persistent caches | Phase 5 |
 | D-5 | Whether OEM files remain a distinct mount or are bind-mounted from the shared persistent UBIFS volume | Bind mounts from `persist` | Phase 9 |
 | D-6 | DNSSEC validation (later milestone) and whether v1 should at least validate-and-pass AD from a trusted upstream | Pass-through only in v1 | Post-P8 |
@@ -1633,16 +1665,19 @@ P0 ──────────────────> P9 (parallel, spare b
 | D-17 | Values larger than one extent: reject (v1) vs overflow runs with wide slots (v2) | Reject in v1; overflow in v2 if real zones need it | Phase 5 |
 | D-18 | In-flight coalescing of identical upstream queries: a shared reply is not retained, but it is the nearest thing to a cache | Off by default; enable only by explicit config | Phase 4 |
 | D-19 | Iterative recursion: stay forwarding-only, or allow a bounded delegation/NS cache as a documented exception to the no-upstream-caching rule | Forwarding-only; recursion stays on hold | Before Phase 10 |
-| D-20 | Durable store for about 1,000 records: coordinode LSM (as specified) vs one immutable snapshot file committed by generation (no LSM, no compaction thread, one write per commit) | Keep the LSM as specified until the Phase 5 spike compares them; recommendation: prefer the snapshot file if the engine's flush-atomicity gate (§9.6) is hard to meet or the LSM costs more than it gives | Phase 1–5 |
+| D-20 | Durable store for about 1,000 records: coordinode LSM (as specified) vs one immutable snapshot file committed by generation (no LSM, no compaction thread, one write per commit) | **Coordinode LSM is critical and shipped** (`coordinode-lsm-tree`, pinned rev 708fe5fd, `IoUringRawFs` backend, flush-before-ack per §9.6). An interim snapshot-file store was superseded in rev. 5; the snapshot format survives only as the backup export format. Do not remove or replace the engine without a new decision record | Phase 1–5 (resolved rev. 5) |
 | D-21 | Rules engine: developed later; v1 ships hook points only | Hooks are no-ops; reserved `rules.proto`, namespaces `0x06`/`0x08`; no rule requests in control/REST | Phase 7 start |
 | D-22 | A name under a registered admin zone with no matching record: forward upstream (as specified) vs answer NXDOMAIN/NODATA locally | Forward by default; per-zone `authoritative` flag opts in to local NXDOMAIN/NODATA | Phase 4 |
+| D-23 | HTTP server for `dnxapi`: hyper 1.x (`http1` + `server`) on the in-house executor vs an own parser on `httparse` | **hyper**; accepts the executor and the owned-buffer I/O adapter for `dnxapi` only | Phase 1 (size/RSS probe) |
+| D-24 | Engine ring ABI: let the coordinode engine use the `io-uring` crate (same gated ARMv7 bypass), or keep its `io-uring-raw` backend | Keep `io-uring-raw` until Phase 1 shows the crate path works on ARMv7 and under the musl target | Phase 1 |
+| D-25 | MSRV | `rust-version = "1.99"` (required by the pinned `coordinode-lsm-tree` revision, rev. 5); raise deliberately only with a recorded reason | Kickoff (rev. 5) |
 
 ---
 
 ## 23. Engineering conventions
 
 - **Commits:** Conventional Commits 1.0.0 (`feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`); scope by directory: `io`, `core`, `tool`, `api`, `proto`, `build`, `docs`. Breaking changes marked with `!`/`BREAKING CHANGE:`; unrelated changes go in separate commits.
-- **Lints:** the BeautifulRust `[lints]` block in `Cargo.toml` plus `clippy.toml` (`max-fn-params-bools = 0`), with project additions `indexing_slicing` and `arithmetic_side_effects` in codec/key/io code; `#![forbid(unsafe_code)]` (including all of `src/storage`) everywhere except `src/io/{sys,ring,buf}.rs`; `cargo clippy --all-targets --all-features -- -D warnings`; `rustfmt` check; `cargo doc --no-deps`; suppressions only via `#[expect(.., reason)]`. No `#![deny(warnings)]` in source.
+- **Lints:** the BeautifulRust `[lints]` block in `Cargo.toml` plus `clippy.toml` (`max-fn-params-bools = 0`), with project additions `indexing_slicing` and `arithmetic_side_effects` in codec/key/io code; `#![forbid(unsafe_code)]` (including all of `src/storage`) everywhere except `src/io/{ring,buf}.rs`; `cargo clippy --all-targets --all-features -- -D warnings`; `rustfmt` check; `cargo doc --no-deps`; suppressions only via `#[expect(.., reason)]`. No `#![deny(warnings)]` in source.
 - **Agent skills:** coding agents load `rust-best-practices` when writing Rust and `rust-review` when reviewing; `AGENTS.md` lists where dnxpro intentionally overrides the skill (single-package layering, no `anyhow`/`tracing`/async/allocator crates).
 - **Docs-as-gates:** each phase's exit criteria are checked in a `docs/phase-N-report.md` with measurements from the target board, not from the host.
 - **Decision records:** every D-n decision is recorded in `docs/decisions/` with context, options, outcome.
@@ -1673,6 +1708,7 @@ P0 ──────────────────> P9 (parallel, spare b
 - [Buffa repository](https://github.com/anthropics/buffa)
 - [Buffa user guide](https://github.com/anthropics/buffa/blob/main/docs/guide.md)
 - [Buffa build-time integration](https://docs.rs/buffa-build/latest/buffa_build/)
+- [serde-json-core](https://github.com/rust-embedded-community/serde-json-core) — `no_std` JSON (de)serialization for the HTTP edge (feature `api-json`, D-3)
 
 ### DNS and HTTP specifications
 
@@ -1685,7 +1721,7 @@ P0 ──────────────────> P9 (parallel, spare b
 - [RFC 7766 — DNS Transport over TCP](https://www.rfc-editor.org/rfc/rfc7766)
 - [RFC 9156 — DNS Query Name Minimisation](https://www.rfc-editor.org/rfc/rfc9156)
 - [RFC 9457 — Problem Details for HTTP APIs](https://www.rfc-editor.org/rfc/rfc9457)
-- [dnsmasq manual](https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html) — behavior reference for the compatibility map
+- [Legacy resolver manual](https://thekelleys.org.uk/dnsmasq/docs/dnsmasq-man.html) — behaviour reference only for §13.2; not integrated, linked, or copied
 
 ---
 
@@ -1693,21 +1729,16 @@ P0 ──────────────────> P9 (parallel, spare b
 
 dnxpro is ready for first production deployment when:
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:c804746c0d0a317e933c345d3ffd00ffbc05fcf90b330e0c824aca7ef02c9cd6 -->
-
 - the exact board, NAND, kernel and io_uring tier are identified and recorded;
 - the syscall-allowlist gate proves `dnxpro`, `dnxtool` and `dnxapi` perform all steady-state I/O through io_uring on ARM32/UBIFS, and LSM file operations are confirmed to use the raw ring backend;
-- the forwarder, admin read cache, local data and rewrite hooks pass their v1 behavior suites, and no upstream answer is retained in RAM or on flash. Rewrite actions and their dnsmasq equivalence tests are deferred (D-21);
-- the Coordinode revision and Buffa generator are pinned; storage and control protocol are binary protobuf with no JSON/BSON/Serde; JSON exists only behind `api-json` at the HTTP edge;
+- release binaries are static ELF32 ARM (musl) with no `INTERP`/`NEEDED` entries, sizes recorded against the §3.4 budget, and the io_uring ABI check passes for the pinned `io-uring` version;
+- the forwarder, admin read cache, local data and rewrite engine meet their behavior suites, and no upstream answer is retained in RAM or on flash (test green); including the legacy-equivalence tests;
+- the Coordinode revision and Buffa generator are pinned; storage and control protocol are binary protobuf with no JSON/BSON; JSON exists only behind `api-json` at the HTTP edge, via `serde-json-core` (typed DTOs; the full `serde_json` crate is not used);
 - the durable store and the RAM admin index are tested with the expected dataset (about 1,000 records) and the 10× envelope (10,000 records), with measured startup load time, atomic index swap and commit durability;
-- memory, queue and fd limits are measured and enforced; `dnxpro` ≤ 32 MiB and `dnxapi` ≤ 6 MiB RSS at peak test load, or the budgets are revised with evidence;
+- memory, queue and fd limits are measured and enforced; `dnxpro` ≤ 32 MiB and `dnxapi` ≤ 8 MiB RSS at peak test load, or the budgets are revised with evidence;
 - the database contains only DNS records and metadata (content-policy test green), commits are durable-before-acknowledgment, and recovery passes fault injection at every flush boundary, including rule-change atomicity;
 - the unified UBI layout has passed boot, update, recovery and power-cut testing;
 - NAND write amplification is measured and within the budget derived from the actual flash part;
-- an operator can inspect, back up, restore and roll back the device, and migrate from dnsmasq, without manually modifying raw NAND.
-
-<!-- /coderabbit-ai-generated:v1 -->
+- an operator can inspect, back up, restore and roll back the device, and migrate from a legacy resolver, without manually modifying raw NAND.
 
 **The governing design rule:** preserve the boot chain, let UBI/UBIFS manage NAND, keep DNS data on disk, use bounded RAM only for performance, route every data-plane I/O through io_uring, let `dnxpro` alone own state, make every rewrite a deliberate auditable rule, and make every durability claim traceable to a tested flush-on-commit sequence.

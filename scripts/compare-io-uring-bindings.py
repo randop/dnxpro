@@ -10,10 +10,10 @@ root = next(node for node in metadata["resolve"]["nodes"]
             if node["id"] == metadata["resolve"]["root"])
 dependency = next(dep["pkg"] for dep in root["deps"] if dep["name"] == "io_uring")
 package = next(pkg for pkg in metadata["packages"] if pkg["id"] == dependency)
-if package["version"] != "0.7.15":
+if package["version"] != "0.7.17":
     sys.exit("Review the ABI checker when updating io-uring")
 source = Path(package["manifest_path"]).parent / "src/sys"
-# ARM selects this fallback in io-uring 0.7.15's sys.rs.
+# ARM selects this fallback in io-uring 0.7.17's sys.rs.
 if not re.search(r'else\s*\{\s*include!\("sys_x86_64.rs"\);\s*\}',
                  (source / "sys.rs").read_text()):
     sys.exit("io-uring's unsupported-architecture binding selection changed")

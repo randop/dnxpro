@@ -6,7 +6,7 @@ use dnxpro::core::cache::AdminCache;
 use dnxpro::core::config::Config;
 use dnxpro::core::resolver::forward::{route_query, Routing};
 use dnxpro::core::resolver::upstream::UpstreamState;
-use dnxpro::proto::storage::{RrsetValue, ZoneMetadata};
+use dnxpro::proto::storage::ZoneMetadata;
 use dnxpro::storage::Snapshot;
 use std::net::SocketAddr;
 
@@ -183,16 +183,25 @@ fn bogus_priv_keeps_private_reverse_local() {
 #[test]
 fn health_demotes_after_three_failures() {
     let mut upstream = UpstreamState::new(addr("127.0.0.1:15353"));
-    upstream.record_failure();
-    upstream.record_failure();
-    assert!(upstream.healthy(), "two failures do not demote");
-    upstream.record_failure();
-    assert!(!upstream.healthy(), "three consecutive failures demote");
+    upstream.record_failure(std::time::Instant::now());
+    upstream.record_failure(std::time::Instant::now());
+    assert!(
+        upstream.healthy(std::time::Instant::now()),
+        "two failures do not demote"
+    );
+    upstream.record_failure(std::time::Instant::now());
+    assert!(
+        !upstream.healthy(std::time::Instant::now()),
+        "three consecutive failures demote"
+    );
     // A success resets the streak.
     let mut upstream = UpstreamState::new(addr("127.0.0.1:15353"));
-    upstream.record_failure();
-    upstream.record_failure();
+    upstream.record_failure(std::time::Instant::now());
+    upstream.record_failure(std::time::Instant::now());
     upstream.record_success();
-    upstream.record_failure();
-    assert!(upstream.healthy(), "scattered failures do not demote");
+    upstream.record_failure(std::time::Instant::now());
+    assert!(
+        upstream.healthy(std::time::Instant::now()),
+        "scattered failures do not demote"
+    );
 }

@@ -90,48 +90,30 @@ impl ProbeReport {
 pub fn probe() -> Result<ProbeReport, IoError> {
     let mut ring = Ring::new(8, Some(16))?;
     let features = ring.features();
-    if let Some(report) = probe_by_register(&mut ring)? {
+    if let Some(report) = probe_by_register(&mut ring) {
         return Ok(report);
     }
     Ok(probe_functional(&mut ring, features))
 }
 
-/// REGISTER_PROBE path; returns `None` when the register syscall refuses.
-fn probe_by_register(ring: &mut Ring) -> Result<Option<ProbeReport>, IoError> {
-    // io_uring_probe: last_op, ops_len, resv(u16), resv2([u32;3]), ops[]
-    // io_uring_probe_op: op(u8), resv(u8), flags(u16), resv2(u32) = 8 bytes.
-    const LAST_OP_GUESS: usize = 48;
-    let mut buf = [0u8; 16 + LAST_OP_GUESS * 8];
-    let ret = sys::io_uring_register(
-        ring.fd(),
-        sys::register_op::PROBE,
-        buf.as_mut_ptr().cast::<core::ffi::c_void>(),
-        48,
-    );
-    if ret.is_err() {
-        return Ok(None);
+/// `IORING_REGISTER_PROBE` path (through the io-uring crate); returns
+/// `None` when the register op refuses, falling back to functional
+/// probing.
+fn probe_by_register(ring: &mut Ring) -> Option<ProbeReport> {
+    let mut probe = io_uring::register::Probe::new();
+    if ring.register_probe(&mut probe).is_err() {
+        return None;
     }
-    let invalid = || IoError::Ring("invalid REGISTER_PROBE record".into());
-    let byte = |offset: usize| buf.get(offset).copied().ok_or_else(invalid);
-    let ops_len = usize::from(byte(1)?);
     let mut supported = vec![false; 256];
-    for i in 0..ops_len {
-        let rec = i
-            .checked_mul(8)
-            .and_then(|n| n.checked_add(16))
-            .ok_or_else(invalid)?;
-        let op = byte(rec)?;
-        let flags = u16::from_ne_bytes([
-            byte(rec.checked_add(2).ok_or_else(invalid)?)?,
-            byte(rec.checked_add(3).ok_or_else(invalid)?)?,
-        ]);
-        *supported.get_mut(usize::from(op)).ok_or_else(invalid)? = flags & 1 != 0;
+    for (op, slot) in supported.iter_mut().enumerate() {
+        let opcode = u8::try_from(op).unwrap_or(u8::MAX);
+        *slot = probe.is_supported(opcode);
     }
-    Ok(Some(ProbeReport {
+    Some(ProbeReport {
         supported,
         method: ProbeMethod::Register,
         features: ring.features(),
-    }))
+    })
 }
 
 /// Functional fallback: submit each op and inspect the completion.

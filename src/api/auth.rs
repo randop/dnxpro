@@ -1,6 +1,9 @@
 //! Bearer-token authentication with constant-time comparison (plan
 //! section 12). Problem+json bodies live in `problem.rs`.
 
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+
 /// Reasons authentication can fail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthVerdict {
@@ -32,8 +35,6 @@ impl Scope {
     }
 }
 
-use sha2::{Digest, Sha256};
-use subtle::ConstantTimeEq;
 #[derive(Clone)]
 struct Entry {
     salt: [u8; 16],
@@ -56,7 +57,11 @@ fn hash(salt: &[u8; 16], token: &str) -> [u8; 32] {
         .into()
 }
 impl Tokens {
-    pub(super) fn add(&mut self, scope: Scope, value: &str) -> Result<(), super::ApiError> {
+    /// Adds one bearer token under `scope`, storing only its salted digest.
+    ///
+    /// # Errors
+    /// Returns an error for an empty token or when the 256-entry cap is hit.
+    pub fn add(&mut self, scope: Scope, value: &str) -> Result<(), super::ApiError> {
         if value.is_empty() || self.0.len() >= 256 {
             return Err(super::ApiError(
                 "empty token or token limit exceeded".into(),
@@ -72,8 +77,11 @@ impl Tokens {
         });
         Ok(())
     }
-    /// Load one `scope:salt_hex:sha256_hex` entry.
-    pub(super) fn load_entry(&mut self, line: &str) -> Result<(), super::ApiError> {
+    /// Load one `scope:salt_hex:sha256_hex` entry (token-file format).
+    ///
+    /// # Errors
+    /// Returns an error for a malformed entry or when the cap is hit.
+    pub fn load_entry(&mut self, line: &str) -> Result<(), super::ApiError> {
         fn hex<const N: usize>(s: &str) -> Option<[u8; N]> {
             if s.len() != N * 2 {
                 return None;

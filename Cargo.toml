@@ -15,10 +15,10 @@ build = "build.rs"
 # Features are additive and bare-named; none removes or changes a public item.
 
 [features]
-default = []
+default = ["server", "tool", "api"]
 server = ["dep:coordinode-lsm-tree", "dep:buffa"]  # core + storage + io: the dnxpro DNS server
 tool = ["dep:buffa"]                               # dnxtool CLI + control client
-api = ["dep:buffa", "dep:httparse", "dep:sha2", "dep:subtle"]                # dnxapi HTTP REST core + control client
+api = ["dep:buffa", "dep:hyper", "dep:http-body-util", "dep:bytes", "dep:sha2", "dep:subtle"]  # dnxapi HTTP REST core + control client
 api-json = ["api"]                                 # JSON codec at the HTTP edge only
 metrics = []                                       # extra counters, test builds first
 test-util = ["dep:buffa"]                          # io::mock + storage::MemStorage for host tests (io::uds needs buffa via proto)
@@ -40,14 +40,17 @@ path = "src/bin/dnxapi.rs"
 required-features = ["api"]
 
 [dependencies]
-# API-only portable Rust (MIT/Apache-2.0): fixed-size bearer digests and
-# constant-time comparisons without an external crypto library on ARM32.
-sha2 = { version = "0.10", default-features = false, optional = true }
-subtle = { version = "2", default-features = false, optional = true }
 # libc: raw syscalls for the io layer (socket/bind/listen/setsockopt at setup
 # time, io_uring setup/enter/register, mmap, signalfd, eventfd, getrandom).
 # No async runtime, no mio, no tokio.
 libc = "0.2"
+
+# The io_uring ring itself (plan sections 3.2, 4.2, rule 7): pinned exactly,
+# used only through the wrapper in src/io/ring.rs. On ARMv7 the crate's
+# prebuilt x86_64 kernel-ABI bindings are used via the gated
+# `--cfg io_uring_skip_arch_check` bypass (.cargo/config.toml) while
+# scripts/check-io-uring-abi.sh passes for this version.
+io-uring = "=0.7.17"
 
 # The pinned LSM engine (plan section 4.1): git dependency pinned to a
 # reviewed commit, default features off (no rayon "parallel", no "io-uring"
@@ -59,8 +62,18 @@ coordinode-lsm-tree = { git = "https://github.com/structured-world/coordinode-ls
 # Buffa protobuf runtime: generated storage/rules/control messages.
 buffa = { version = "=0.9.2", default-features = false, features = ["std"], optional = true }
 
-# HTTP/1.1 parsing at the dnxapi edge (pure Rust, no framework).
-httparse = { version = "1", default-features = false, optional = true }
+# HTTP/1.1 server at the dnxapi edge (plan section 4.3, D-23): hyper http1
+# only, on our own io_uring adapters; no tokio runtime (hyper's transitive
+# tokio carries only the sync feature). httparse/http/httpdate arrive
+# transitively through hyper.
+hyper = { version = "1", default-features = false, features = ["http1", "server"], optional = true }
+http-body-util = { version = "0.1", default-features = false, optional = true }
+bytes = { version = "1", optional = true }
+
+# Bearer-token digests at the dnxapi edge: salted SHA-256 stored instead of
+# plaintext tokens, constant-time digest comparison. API feature only.
+sha2 = { version = "0.10", default-features = false, optional = true }
+subtle = { version = "2", default-features = false, optional = true }
 
 # Error types outside src/io (plan D-14): compile-time only.
 # src/io keeps hand-written errors so the io layer stays dependency-free.

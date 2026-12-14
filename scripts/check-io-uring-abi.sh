@@ -1,8 +1,8 @@
 #!/bin/sh
 # Verify that the io_uring kernel ABI structs used by dhxpro have the same
-# layout on ARMv7 as the x86_64 definitions shipped by io-uring 0.7.15.
+# layout on ARMv7 as the x86_64 definitions shipped by io-uring 0.7.17.
 #
-# io-uring 0.7.15 rejects 32-bit targets at compile time. dhxpro bypasses that
+# io-uring 0.7.17 rejects 32-bit targets at compile time. dhxpro bypasses that
 # check for armv7-unknown-linux-musleabihf (see .cargo/config.toml) only after
 # this check confirms the fixed-width kernel ABI is identical.
 set -eu

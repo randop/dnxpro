@@ -70,7 +70,13 @@ fn spawn_server(path: &std::path::Path) -> std::thread::JoinHandle<()> {
         server.arm(&mut rt).expect("arm");
         // Serve a bounded number of iterations, then exit.
         let deadline = Instant::now() + Duration::from_secs(2);
+        let wake_owner = rt.reserve_handler();
         while Instant::now() < deadline {
+            // run_once waits for a completion; with only the accept
+            // outstanding that could block forever once the connection
+            // idle timer is cancelled on close. A short timeout tick
+            // bounds every iteration so the deadline is observed.
+            let _ = rt.arm_timeout(Duration::from_millis(100), 0, wake_owner);
             if rt.run_once().is_err() {
                 break;
             }

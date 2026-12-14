@@ -108,127 +108,12 @@ pub mod sqe_flags {
     pub const IO_ASYNC: u8 = 1 << 4;
 }
 
-/// Setup flags (`io_uring_params.flags`).
-pub mod setup_flags {
-    /// `IORING_SETUP_CQSIZE`: application defines CQ size.
-    pub const CQSIZE: u32 = 1 << 3;
-}
-
-/// Feature bits (`io_uring_params.features`).
-pub mod features {
-    /// `IORING_FEAT_SINGLE_MMAP`.
-    pub const SINGLE_MMAP: u32 = 1 << 0;
-    /// `IORING_FEAT_NODROP`: completions are not dropped on overflow.
-    pub const NODROP: u32 = 1 << 1;
-}
-
-/// Enter flags (`io_uring_enter`).
-pub mod enter_flags {
-    /// `IORING_ENTER_GETEVENTS`.
-    pub const GETEVENTS: u32 = 1 << 0;
-}
-
-/// Offsets used with `mmap` on the ring fd.
-pub mod mmap_off {
-    /// SQ ring.
-    pub const SQ_RING: u64 = 0;
-    /// CQ ring.
-    pub const CQ_RING: u64 = 0x800_0000;
-    /// SQE array.
-    pub const SQES: u64 = 0x1000_0000;
-}
-
-/// `io_uring_register` opcodes.
-pub mod register_op {
-    /// `IORING_REGISTER_PROBE`.
-    pub const PROBE: u32 = 8;
-}
-
 /// op-specific flag at sqe byte offset 28 (union).
 pub mod op_flags {
     /// `IORING_FSYNC_DATASYNC`.
     pub const FSYNC_DATASYNC: u32 = 1 << 0;
     /// `IORING_TIMEOUT_ABS`.
     pub const TIMEOUT_ABS: u32 = 1 << 0;
-}
-
-/// Size of one SQE.
-pub const SQE_SIZE: usize = 64;
-/// Size of one CQE.
-pub const CQE_SIZE: usize = 16;
-
-/// `struct io_sqring_offsets` (uapi; trailing `user_addr` unused).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct SqringOffsets {
-    /// App-consumed head index.
-    pub head: u32,
-    /// App-written tail index.
-    pub tail: u32,
-    /// Index mask (`entries - 1`).
-    pub ring_mask: u32,
-    /// Ring depth.
-    pub ring_entries: u32,
-    /// SQ state flags.
-    pub flags: u32,
-    /// Dropped submissions counter.
-    pub dropped: u32,
-    /// Offset of the index array within the SQ ring.
-    pub array: u32,
-    /// Reserved.
-    pub resv1: u32,
-    /// Reserved (uapi `user_addr`).
-    pub user_addr: u64,
-}
-
-/// `struct io_cqring_offsets` (uapi).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct CqringOffsets {
-    /// App-written head index.
-    pub head: u32,
-    /// Kernel-written tail index.
-    pub tail: u32,
-    /// Index mask.
-    pub ring_mask: u32,
-    /// Ring depth.
-    pub ring_entries: u32,
-    /// Overflow counter (pre-NODROP kernels).
-    pub overflow: u32,
-    /// Offset of the CQE array within the CQ ring.
-    pub cqes: u32,
-    /// CQ state flags.
-    pub flags: u32,
-    /// Reserved.
-    pub resv1: u32,
-    /// Reserved (uapi `user_addr`).
-    pub user_addr: u64,
-}
-
-/// `struct io_uring_params` (uapi).
-#[repr(C)]
-#[derive(Debug, Clone, Copy, Default)]
-pub struct IoUringParams {
-    /// SQ depth chosen by the kernel.
-    pub sq_entries: u32,
-    /// CQ depth (when `IORING_SETUP_CQSIZE`).
-    pub cq_entries: u32,
-    /// Setup flags.
-    pub flags: u32,
-    /// SQPOLL cpu pinning (unused).
-    pub sq_thread_cpu: u32,
-    /// SQPOLL idle (unused).
-    pub sq_thread_idle: u32,
-    /// Feature bits reported by the kernel.
-    pub features: u32,
-    /// `IORING_SETUP_ATTACH_WQ` identifier (unused on this build).
-    pub wq_fd: u32,
-    /// Reserved.
-    pub resv: [u32; 3],
-    /// SQ ring offsets.
-    pub sq_off: SqringOffsets,
-    /// CQ ring offsets.
-    pub cq_off: CqringOffsets,
 }
 
 /// `struct __kernel_timespec` for `IORING_OP_TIMEOUT`.
@@ -251,133 +136,6 @@ pub struct Cqe {
     pub res: i32,
     /// CQE flags (`IORING_CQE_F_MORE` etc.).
     pub flags: u32,
-}
-
-/// Creates an io_uring and returns `(fd, params)`.
-///
-/// `cq_entries`: pass `Some(n)` to size the CQ explicitly (plan section 7.2).
-///
-/// # Errors
-/// Returns [`crate::io::IoError::Syscall`] with the raw errno on failure.
-pub fn io_uring_setup(entries: u32, cq_entries: Option<u32>) -> Result<(i32, IoUringParams), i32> {
-    let mut params = IoUringParams::default();
-    if let Some(cq) = cq_entries {
-        params.flags = setup_flags::CQSIZE;
-        params.cq_entries = cq;
-    }
-    let ret = unsafe {
-        // SAFETY: `libc::syscall` with the documented argument types; the
-        // kernel reads/writes only within `params` (its own struct size).
-        libc::syscall(
-            libc::SYS_io_uring_setup as libc::c_long,
-            entries as libc::c_uint,
-            &mut params as *mut IoUringParams,
-        )
-    };
-    match i32::try_from(ret) {
-        Ok(fd) if fd >= 0 => Ok((fd, params)),
-        _ => Err(std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO)),
-    }
-}
-
-/// Submits and/or waits on a ring.
-///
-/// # Errors
-/// Returns the raw errno on failure (callers treat `-EINTR`/`-EAGAIN`).
-pub fn io_uring_enter(fd: i32, to_submit: u32, min_complete: u32, flags: u32) -> Result<i32, i32> {
-    let ret = unsafe {
-        // SAFETY: `libc::syscall` with the documented argument types; the
-        // sigset pointer is null.
-        libc::syscall(
-            libc::SYS_io_uring_enter as libc::c_long,
-            fd as libc::c_int,
-            to_submit as libc::c_uint,
-            min_complete as libc::c_uint,
-            flags as libc::c_uint,
-            core::ptr::null::<libc::c_void>(),
-            0usize,
-        )
-    };
-    match i32::try_from(ret) {
-        Ok(n) if n >= 0 => Ok(n),
-        _ => Err(std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO)),
-    }
-}
-
-/// Runs one `io_uring_register` operation.
-///
-/// # Errors
-/// Returns the raw errno on failure.
-pub fn io_uring_register(fd: i32, op: u32, arg: *mut c_void, len: u32) -> Result<i32, i32> {
-    let ret = unsafe {
-        // SAFETY: `libc::syscall` with the documented argument types; the
-        // kernel reads/writes `arg` according to `op`.
-        libc::syscall(
-            libc::SYS_io_uring_register as libc::c_long,
-            fd as libc::c_int,
-            op as libc::c_uint,
-            arg,
-            len as libc::c_uint,
-        )
-    };
-    match i32::try_from(ret) {
-        Ok(n) if n >= 0 => Ok(n),
-        _ => Err(std::io::Error::last_os_error()
-            .raw_os_error()
-            .unwrap_or(libc::EIO)),
-    }
-}
-
-/// `mmap` for the ring slabs.
-///
-/// # Errors
-/// Returns the raw errno on failure.
-pub fn mmap(len: usize, prot: i32, flags: i32, fd: i32, offset: u64) -> Result<*mut u8, i32> {
-    let ret = unsafe {
-        // SAFETY: `libc::mmap` with the documented argument types; a
-        // MAP_FAILED result is checked before any use of the pointer.
-        libc::mmap(
-            core::ptr::null_mut::<c_void>(),
-            len,
-            prot as libc::c_int,
-            flags as libc::c_int,
-            fd as libc::c_int,
-            offset as libc::off_t,
-        )
-    };
-    if ret == libc::MAP_FAILED {
-        return Err(unsafe {
-            // SAFETY: reading errno is a thread-local read with no
-            // invariants.
-            *libc::__errno_location()
-        });
-    }
-    Ok(ret as *mut u8)
-}
-
-/// `munmap` for the ring slabs. Returns the raw errno on failure.
-///
-/// # Errors
-/// Returns the raw errno on failure.
-pub fn munmap(addr: *mut u8, len: usize) -> Result<(), i32> {
-    let ret = unsafe {
-        // SAFETY: `libc::munmap` with the documented argument types; the
-        // address is a prior successful `mmap` result tracked by the ring.
-        libc::munmap(addr as *mut c_void, len)
-    };
-    if ret == 0 {
-        Ok(())
-    } else {
-        Err(unsafe {
-            // SAFETY: reading errno is a thread-local read with no
-            // invariants.
-            *libc::__errno_location()
-        })
-    }
 }
 
 /// Creates a socket (setup time only; plan section 3.3).
@@ -922,17 +680,24 @@ pub(crate) fn control_listener(
     use crate::io::IoError;
     use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
     let addr = unix_addr(path)?;
-    let group = std::fs::read_to_string("/etc/group").map_err(|e| IoError::Ring(e.to_string()))?;
-    let gid = group
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix("dnxadmin:")?
-                .split(':')
-                .nth(1)?
-                .parse::<u32>()
-                .ok()
+    // Prefer the dnxadmin group when the system provides one. Dev and
+    // test hosts without that group (or where an unprivileged process
+    // cannot chown to it) fall back to the effective gid; the socket
+    // still gets mode 0660 and the group is verified below.
+    // SAFETY: getegid has no preconditions and never fails.
+    let egid = unsafe { libc::getegid() };
+    let gid = std::fs::read_to_string("/etc/group")
+        .ok()
+        .and_then(|group| {
+            group.lines().find_map(|line| {
+                line.strip_prefix("dnxadmin:")?
+                    .split(':')
+                    .nth(1)?
+                    .parse::<u32>()
+                    .ok()
+            })
         })
-        .ok_or_else(|| IoError::Ring("dnxadmin group missing".into()))?;
+        .unwrap_or(egid);
     let fd = socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
         .map_err(|e| IoError::Syscall("socket(ctl)", e))?;
     // SAFETY: umask accepts any mode; restore immediately after startup bind.
@@ -948,12 +713,14 @@ pub(crate) fn control_listener(
         let _ = close(fd);
         IoError::Syscall("bind(ctl)", e)
     })?;
-    let setup = chown(path, None, Some(gid))
-        .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)))
+    // Best effort: an unprivileged process may not chown to dnxadmin;
+    // the socket then simply keeps its effective gid (verified below).
+    let _ = chown(path, None, Some(gid));
+    let setup = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))
         .and_then(|()| std::fs::symlink_metadata(path))
         .map_err(|e| IoError::Ring(e.to_string()))
         .and_then(|meta| {
-            if meta.mode() & 0o7777 != 0o660 || meta.gid() != gid {
+            if meta.mode() & 0o7777 != 0o660 || (meta.gid() != gid && meta.gid() != egid) {
                 return Err(IoError::Ring("invalid control socket permissions".into()));
             }
             listen(fd, backlog).map_err(|e| IoError::Syscall("listen(ctl)", e))

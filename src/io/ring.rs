@@ -1,120 +1,159 @@
 //! SQ/CQ ring management (plan section 7.2, file `ring.rs`).
 //!
-//! One `Ring` per thread that performs I/O; the type is `!Send` by design
-//! (it owns raw mmap pointers). Submissions are batched and flushed with one
-//! `io_uring_enter` per loop iteration, which also waits for at least one
-//! completion. The `user_data` layout is `kind:8 | generation:24 | slot:32`
-//! (plan section 7.2) and is set by the submitter; this layer treats it as
+//! The ring mechanics (setup, SQ/CQ mmap, batched enter) come from the
+//! `io-uring` crate, pinned in `Cargo.toml`; this module is the single
+//! wrapper the rest of `src/io` reaches the ring through (AGENTS.md
+//! rule 7: no raw `io_uring_*` syscalls elsewhere). The crate is
+//! `Send + Sync`, but a `Ring` is single-owner by design (rule 5), so
+//! the wrapper is `!Send`/`!Sync` via a raw-pointer marker and never
+//! gains `Send`/`Sync` impls.
+//!
+//! Submissions are batched and flushed with one enter per loop
+//! iteration, which also waits for at least one completion. The
+//! `user_data` layout is `kind:8 | generation:24 | slot:32` (plan
+//! section 7.2) and is set by the submitter; this layer treats it as
 //! opaque.
 //!
-//! Buffer ownership invariant (plan section 7.2, AGENTS.md rule 3): a buffer
-//! submitted to the kernel is owned by the kernel until its CQE is reaped,
-//! including after cancellation. This layer never touches submitted buffers;
-//! the invariant is enforced by the op submitters (the reactor slot table
-//! and the socket handlers).
+//! Buffer ownership invariant (plan section 7.2, AGENTS.md rule 3): a
+//! buffer submitted to the kernel is owned by the kernel until its CQE
+//! is reaped, including after cancellation. This layer never touches
+//! submitted buffers; the invariant is enforced by the op submitters
+//! (the reactor slot table and the socket handlers).
 
-use crate::io::sys::{self, Cqe, IoUringParams, CQE_SIZE, SQE_SIZE};
+use crate::io::sys::Cqe;
 use crate::io::{IoError, Sqe};
-use std::sync::atomic::{AtomicU32, Ordering};
+use io_uring::cqueue;
+use io_uring::squeue;
+use std::marker::PhantomData;
+use std::os::fd::AsRawFd as _;
 
-/// A raw, single-owner io_uring ring.
-#[derive(Debug)]
-pub struct Ring {
-    fd: i32,
-    params: IoUringParams,
-    sq_mmap: *mut u8,
-    sq_mmap_len: usize,
-    cq_mmap: *mut u8,
-    cq_mmap_len: usize,
-    sqes_mmap: *mut u8,
-    sqes_mmap_len: usize,
-    /// SQ head as last seen from the kernel (our tail is authoritative).
-    sq_cached_head: u32,
-    /// Our SQ tail (monotonic; the shared copy is written on flush).
-    sq_tail: u32,
-    /// CQ tail as last seen from the kernel.
-    cq_cached_tail: u32,
-    /// Our CQ head (monotonic; the shared copy is written on advance).
-    cq_head: u32,
-    /// Entries reported by the kernel for the SQ.
-    sq_entries: u32,
-    /// Entries reported by the kernel for the CQ.
-    cq_entries: u32,
+/// `IORING_FEAT_*` bits (kernel `io_uring_params.features`), reconstructed
+/// from the crate's `Parameters` predicates. `REG_REG_RING` (1 << 13)
+/// and `RW_ATTR` (1 << 16) have no predicate in io-uring 0.7.17 and read
+/// as clear; the tier logic only consumes `NODROP`.
+mod feat {
+    pub(super) const SINGLE_MMAP: u32 = 1 << 0;
+    pub(super) const NODROP: u32 = 1 << 1;
+    pub(super) const SUBMIT_STABLE: u32 = 1 << 2;
+    pub(super) const RW_CUR_POS: u32 = 1 << 3;
+    pub(super) const CUR_PERSONALITY: u32 = 1 << 4;
+    pub(super) const FAST_POLL: u32 = 1 << 5;
+    pub(super) const POLL_32BITS: u32 = 1 << 6;
+    pub(super) const SQPOLL_NONFIXED: u32 = 1 << 7;
+    pub(super) const EXT_ARG: u32 = 1 << 8;
+    pub(super) const NATIVE_WORKERS: u32 = 1 << 9;
+    pub(super) const RSRC_TAGS: u32 = 1 << 10;
+    pub(super) const CQE_SKIP: u32 = 1 << 11;
+    pub(super) const LINKED_FILE: u32 = 1 << 12;
+    pub(super) const RECVSEND_BUNDLE: u32 = 1 << 14;
+    pub(super) const MIN_TIMEOUT: u32 = 1 << 15;
+    pub(super) const NO_IOWAIT: u32 = 1 << 17;
 }
 
-// SAFETY-BOUNDARY: all pointer dereferences are in unsafe blocks below, each
-// covered by a SAFETY comment naming the invariant (mmap region valid for
-// the ring lifetime; indices masked to the ring size). Raw pointers keep the
-// type !Send/!Sync by construction; never implement Send/Sync for it
-// (AGENTS.md rule 5).
+fn feature_bits(params: &io_uring::Parameters) -> u32 {
+    let mut bits = 0;
+    if params.is_feature_single_mmap() {
+        bits |= feat::SINGLE_MMAP;
+    }
+    if params.is_feature_nodrop() {
+        bits |= feat::NODROP;
+    }
+    if params.is_feature_submit_stable() {
+        bits |= feat::SUBMIT_STABLE;
+    }
+    if params.is_feature_rw_cur_pos() {
+        bits |= feat::RW_CUR_POS;
+    }
+    if params.is_feature_cur_personality() {
+        bits |= feat::CUR_PERSONALITY;
+    }
+    if params.is_feature_fast_poll() {
+        bits |= feat::FAST_POLL;
+    }
+    if params.is_feature_poll_32bits() {
+        bits |= feat::POLL_32BITS;
+    }
+    if params.is_feature_sqpoll_nonfixed() {
+        bits |= feat::SQPOLL_NONFIXED;
+    }
+    if params.is_feature_ext_arg() {
+        bits |= feat::EXT_ARG;
+    }
+    if params.is_feature_native_workers() {
+        bits |= feat::NATIVE_WORKERS;
+    }
+    if params.is_feature_resource_tagging() {
+        bits |= feat::RSRC_TAGS;
+    }
+    if params.is_feature_skip_cqe_on_success() {
+        bits |= feat::CQE_SKIP;
+    }
+    if params.is_feature_linked_file() {
+        bits |= feat::LINKED_FILE;
+    }
+    if params.is_feature_recvsend_bundle() {
+        bits |= feat::RECVSEND_BUNDLE;
+    }
+    if params.is_feature_min_timeout() {
+        bits |= feat::MIN_TIMEOUT;
+    }
+    if params.is_feature_no_iowait() {
+        bits |= feat::NO_IOWAIT;
+    }
+    bits
+}
+
+fn syscall_error(stage: &'static str, e: &std::io::Error) -> IoError {
+    IoError::Syscall(stage, e.raw_os_error().unwrap_or(libc::EIO))
+}
+
+/// A single-owner io_uring ring backed by the `io-uring` crate.
+///
+/// `!Send`/`!Sync` by construction (see the module docs); the marker
+/// field also keeps the type from accidentally becoming shareable if
+/// the crate's bounds change.
+pub struct Ring {
+    inner: io_uring::IoUring<squeue::Entry, cqueue::Entry>,
+    fd: i32,
+    features_bits: u32,
+    sq_entries: u32,
+    cq_entries: u32,
+    _not_send: PhantomData<*mut ()>,
+}
+
+impl core::fmt::Debug for Ring {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Ring")
+            .field("fd", &self.fd)
+            .field("features", &self.features_bits)
+            .field("sq_entries", &self.sq_entries)
+            .field("cq_entries", &self.cq_entries)
+            .finish_non_exhaustive()
+    }
+}
 
 impl Ring {
     /// Creates a ring. `cq_entries` of `None` lets the kernel choose.
     ///
     /// # Errors
-    /// Returns [`IoError::Syscall`] when setup or mmap fails; the stage is
-    /// included.
+    /// Returns [`IoError::Syscall`] when setup fails (stage
+    /// `io_uring_setup`).
     pub fn new(sq_depth: u32, cq_entries: Option<u32>) -> Result<Self, IoError> {
-        let (fd, params) = sys::io_uring_setup(sq_depth, cq_entries)
-            .map_err(|errno| IoError::Syscall("io_uring_setup", errno))?;
-        let sq_entries = params.sq_entries;
-        let cq_entries_k = params.cq_entries;
-        let sq_len = params.sq_off.array as usize + sq_entries as usize * 4;
-        let cq_len = params.cq_off.cqes as usize + cq_entries_k as usize * CQE_SIZE;
-        let sqes_len = sq_entries as usize * SQE_SIZE;
-
-        let sq_map = sys::mmap(
-            sq_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_POPULATE,
-            fd,
-            sys::mmap_off::SQ_RING,
-        )
-        .map_err(|errno| {
-            let _ = sys::close(fd);
-            IoError::Syscall("mmap sq", errno)
-        })?;
-        let cq_map = sys::mmap(
-            cq_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_POPULATE,
-            fd,
-            sys::mmap_off::CQ_RING,
-        )
-        .map_err(|errno| {
-            let _ = sys::munmap(sq_map, sq_len);
-            let _ = sys::close(fd);
-            IoError::Syscall("mmap cq", errno)
-        })?;
-        let sqes_map = sys::mmap(
-            sqes_len,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_POPULATE,
-            fd,
-            sys::mmap_off::SQES,
-        )
-        .map_err(|errno| {
-            let _ = sys::munmap(sq_map, sq_len);
-            let _ = sys::munmap(cq_map, cq_len);
-            let _ = sys::close(fd);
-            IoError::Syscall("mmap sqes", errno)
-        })?;
-
+        let mut builder = io_uring::IoUring::builder();
+        if let Some(cq) = cq_entries {
+            builder.setup_cqsize(cq);
+        }
+        let inner = builder
+            .build(sq_depth)
+            .map_err(|e| syscall_error("io_uring_setup", &e))?;
+        let params = inner.params();
         Ok(Ring {
-            fd,
-            params,
-            sq_mmap: sq_map,
-            sq_mmap_len: sq_len,
-            cq_mmap: cq_map,
-            cq_mmap_len: cq_len,
-            sqes_mmap: sqes_map,
-            sqes_mmap_len: sqes_len,
-            sq_cached_head: 0,
-            sq_tail: 0,
-            cq_cached_tail: 0,
-            cq_head: 0,
-            sq_entries,
-            cq_entries: cq_entries_k,
+            fd: inner.as_raw_fd(),
+            features_bits: feature_bits(params),
+            sq_entries: params.sq_entries(),
+            cq_entries: params.cq_entries(),
+            inner,
+            _not_send: PhantomData,
         })
     }
 
@@ -127,7 +166,7 @@ impl Ring {
     /// Kernel-reported feature bits (`IORING_FEAT_*`).
     #[must_use]
     pub fn features(&self) -> u32 {
-        self.params.features
+        self.features_bits
     }
 
     /// SQ depth reported by the kernel.
@@ -142,121 +181,25 @@ impl Ring {
         self.cq_entries
     }
 
-    /// Number of SQEs queued but not yet flushed.
+    /// Number of SQEs queued but not yet submitted.
     #[must_use]
-    pub fn queued(&self) -> u32 {
-        self.sq_tail.wrapping_sub(self.sq_cached_head)
+    pub fn queued(&mut self) -> u32 {
+        self.inner.submission().len().min(u32::MAX as usize) as u32
     }
 
-    fn sq_field_u32(&self, offset: u32) -> *mut u32 {
-        // Derived pointer helper; callers keep it inside the mapped SQ
-        // region by using only kernel-documented offsets.
-        let p = self.sq_mmap.wrapping_add(offset as usize);
-        p.cast::<u32>()
-    }
-
-    fn cq_field_u32(&self, offset: u32) -> *mut u32 {
-        // Derived pointer helper; callers keep it inside the mapped CQ
-        // region by using only kernel-documented offsets.
-        let p = self.cq_mmap.wrapping_add(offset as usize);
-        p.cast::<u32>()
-    }
-
-    fn sq_mask(&self) -> u32 {
-        self.sq_entries.wrapping_sub(1)
-    }
-
-    fn cq_mask(&self) -> u32 {
-        self.cq_entries.wrapping_sub(1)
-    }
-
-    fn read_sq_head(&self) -> u32 {
-        let p = self.sq_field_u32(self.params.sq_off.head);
-        unsafe {
-            // SAFETY: the pointer is the kernel-documented head field inside
-            // the mapped SQ region; aligned u32 loads cannot tear, and an
-            // acquire load pairs with the kernel's release stores.
-            (&*p.cast::<AtomicU32>()).load(Ordering::Acquire)
-        }
-    }
-
-    fn write_sq_tail_shared(&self, value: u32) {
-        let p = self.sq_field_u32(self.params.sq_off.tail);
-        unsafe {
-            // SAFETY: the app-owned SQ tail inside the mapped region; a
-            // release store publishes the SQE and array slot written before
-            // this call.
-            (&*p.cast::<AtomicU32>()).store(value, Ordering::Release);
-        }
-    }
-
-    fn write_sq_array_slot(&self, index: u32, value: u32) {
-        let p = self.sq_field_u32(self.params.sq_off.array);
-        unsafe {
-            // SAFETY: the index array inside the mapped SQ region; the
-            // index is masked to the ring size so the write stays in
-            // bounds.
-            let slot = p.wrapping_add((index & self.sq_mask()) as usize);
-            *slot = value;
-        }
-    }
-
-    fn write_sqe(&self, index: u32, sqe: &Sqe) {
-        unsafe {
-            // SAFETY: `sqes_mmap` covers `sq_entries * SQE_SIZE` bytes; the
-            // index is masked to the ring size; the plain copy is published
-            // by the release store of the SQ tail afterwards.
-            let slot = self
-                .sqes_mmap
-                .wrapping_add((index & self.sq_mask()) as usize * SQE_SIZE);
-            core::ptr::copy_nonoverlapping(sqe.as_bytes().as_ptr(), slot, SQE_SIZE);
-        }
-    }
-
-    fn read_cq_tail(&self) -> u32 {
-        let p = self.cq_field_u32(self.params.cq_off.tail);
-        unsafe {
-            // SAFETY: kernel-written CQ tail inside the mapped region; an
-            // acquire load pairs with the kernel's release store so the
-            // CQE contents are visible before the tail value.
-            (&*p.cast::<AtomicU32>()).load(Ordering::Acquire)
-        }
-    }
-
-    fn write_cq_head(&self, value: u32) {
-        let p = self.cq_field_u32(self.params.cq_off.head);
-        unsafe {
-            // SAFETY: the app-owned CQ head inside the mapped region; a
-            // release store hands the slots back to the kernel only after
-            // the CQEs were read.
-            (&*p.cast::<AtomicU32>()).store(value, Ordering::Release);
-        }
-    }
-
-    fn read_cq_overflow(&self) -> u32 {
-        let p = self.cq_field_u32(self.params.cq_off.overflow);
-        unsafe {
-            // SAFETY: kernel-written overflow counter inside the mapped
-            // CQ region.
-            (&*p.cast::<AtomicU32>()).load(Ordering::Relaxed)
-        }
-    }
-
-    fn read_cq(&self, index: u32) -> Cqe {
-        unsafe {
-            // SAFETY: the CQE array starts at the kernel-documented `cqes`
-            // offset and spans `cq_entries * CQE_SIZE` bytes inside the
-            // mapped region; the index is masked to the ring size.
-            let base = self.cq_mmap.wrapping_add(self.params.cq_off.cqes as usize);
-            let slot = base.wrapping_add((index & self.cq_mask()) as usize * CQE_SIZE);
-            let mut out = Cqe {
-                user_data: 0,
-                res: 0,
-                flags: 0,
-            };
-            core::ptr::copy_nonoverlapping(slot, &mut out as *mut Cqe as *mut u8, CQE_SIZE);
-            out
-        }
+    /// Fills `probe` from `IORING_REGISTER_PROBE` (capability-tier
+    /// detection, plan section 7.3).
+    ///
+    /// # Errors
+    /// Returns [`IoError::Syscall`] when the register op fails.
+    pub(crate) fn register_probe(
+        &mut self,
+        probe: &mut io_uring::register::Probe,
+    ) -> Result<(), IoError> {
+        self.inner
+            .submitter()
+            .register_probe(probe)
+            .map_err(|e| syscall_error("io_uring_register", &e))
     }
 
     /// Queues one SQE; its `user_data` must already be set.
@@ -264,13 +207,29 @@ impl Ring {
     /// # Errors
     /// Returns [`IoError::Ring`] if the SQ is full (flush first).
     pub fn push(&mut self, sqe: &Sqe) -> Result<(), IoError> {
-        if self.queued() >= self.sq_entries {
-            return Err(IoError::Ring("submission queue full".into()));
+        // `io_uring_sqe` is 64 bytes of plain data on every supported
+        // target; the ABI equivalence with the crate's x86_64 bindings
+        // on ARMv7 is proven by scripts/check-io-uring-abi.sh (rule 7).
+        const _: () = assert!(core::mem::size_of::<squeue::Entry>() == 64);
+        const _: () = assert!(core::mem::size_of::<Sqe>() == 64);
+        let entry: squeue::Entry = unsafe {
+            // SAFETY: `Entry` is `#[repr(C)]` over the 64-byte kernel
+            // `io_uring_sqe` (fixed-width integer fields, no padding
+            // beyond the documented reserved words); `Sqe` is our typed
+            // 64-byte builder over the same layout. The copy reads only
+            // the initialized `as_bytes` array.
+            core::mem::transmute_copy(sqe.as_bytes())
+        };
+        unsafe {
+            // SAFETY: push copies the entry into the SQ ring; every
+            // buffer the SQE references stays owned by the caller (the
+            // reactor slab) until its CQE is reaped, per rule 3 — the
+            // same contract the hand-rolled ring relied on.
+            self.inner
+                .submission()
+                .push(&entry)
+                .map_err(|_| IoError::Ring("submission queue full".into()))?;
         }
-        let index = self.sq_tail;
-        self.write_sqe(index, sqe);
-        self.write_sq_array_slot(index, index & self.sq_mask());
-        self.sq_tail = index.wrapping_add(1);
         Ok(())
     }
 
@@ -278,68 +237,73 @@ impl Ring {
     ///
     /// With `min_complete == 0` this is a submit-only flush; with
     /// `min_complete > 0` it also blocks until that many completions are
-    /// visible (`IORING_ENTER_GETEVENTS`).
+    /// visible. `-EINTR` is retried.
     ///
     /// # Errors
-    /// Returns [`IoError::Syscall`] on failure; `-EINTR` is retried.
+    /// Returns [`IoError::Syscall`] on failure.
     pub fn flush_and_wait(&mut self, min_complete: u32) -> Result<(), IoError> {
-        self.sq_cached_head = self.read_sq_head();
-        let to_submit = self.sq_tail.wrapping_sub(self.sq_cached_head);
-        let wants_events = min_complete > 0;
-        if to_submit == 0 && !wants_events {
-            return Ok(());
-        }
-        self.write_sq_tail_shared(self.sq_tail);
-        let flags = u32::from(wants_events) * sys::enter_flags::GETEVENTS;
         loop {
-            match sys::io_uring_enter(self.fd, to_submit, min_complete, flags) {
-                Ok(_) => {
-                    self.sq_cached_head = self.read_sq_head();
-                    return Ok(());
-                }
-                Err(errno) if errno == libc::EINTR => continue,
-                Err(errno) => return Err(IoError::Syscall("io_uring_enter", errno)),
+            let result = if min_complete == 0 {
+                self.inner.submit()
+            } else {
+                self.inner.submit_and_wait(min_complete as usize)
+            };
+            match result {
+                Ok(_) => return Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(syscall_error("io_uring_enter", &e)),
             }
         }
     }
 
     /// Number of completions available without entering the kernel.
     #[must_use]
-    pub fn ready(&self) -> u32 {
-        self.read_cq_tail().wrapping_sub(self.cq_head)
+    pub fn ready(&mut self) -> u32 {
+        self.inner.completion().len().min(u32::MAX as usize) as u32
     }
 
-    /// Reaps up to `out.len()` completions into `out`, returning the count.
+    /// Reaps up to `out.len()` completions into `out`, returning the
+    /// count, and publishes the consumed CQ slots to the kernel.
     ///
-    /// The caller must call [`Ring::advance`] with the returned count after
-    /// processing the entries.
+    /// Entries are copied out, so the kernel may reuse the CQ slots as
+    /// soon as this returns; callers process the copies.
     #[must_use]
     pub fn reap(&mut self, out: &mut [Cqe]) -> usize {
-        let tail = self.read_cq_tail();
-        self.cq_cached_tail = tail;
-        let available = tail.wrapping_sub(self.cq_head);
-        let count = (available as usize).min(out.len());
-        for i in 0..count {
-            out[i] = self.read_cq(self.cq_head.wrapping_add(i as u32));
+        let mut cq = self.inner.completion();
+        let mut count = 0;
+        for slot in out.iter_mut() {
+            match cq.next() {
+                Some(entry) => {
+                    *slot = Cqe {
+                        user_data: entry.user_data(),
+                        res: entry.result(),
+                        flags: entry.flags(),
+                    };
+                    count += 1;
+                }
+                None => break,
+            }
         }
+        cq.sync();
         count
     }
 
-    /// Publishes `count` reaped completions to the kernel.
-    pub fn advance(&mut self, count: usize) {
-        self.cq_head = self.cq_head.wrapping_add(count as u32);
-        self.write_cq_head(self.cq_head);
+    /// Publishes `count` reaped completions to the kernel. `reap`
+    /// already syncs the CQ head, so this is a harmless re-sync kept
+    /// for the callers' reap/process/advance rhythm.
+    pub fn advance(&mut self, _count: usize) {
+        self.inner.completion().sync();
     }
 
     /// CQ overflow counter (nonzero means completions were dropped on a
     /// pre-NODROP kernel; fatal in tests, plan section 7.2).
     #[must_use]
-    pub fn overflow(&self) -> u32 {
-        self.read_cq_overflow()
+    pub fn overflow(&mut self) -> u32 {
+        self.inner.completion().overflow()
     }
 
-    /// Blocking helper for the storage ring: flushes submissions, waits for
-    /// one completion and returns it.
+    /// Blocking helper for the storage ring: flushes submissions, waits
+    /// for one completion and returns it.
     ///
     /// # Errors
     /// Returns [`IoError::Syscall`] when the wait fails.
@@ -358,15 +322,5 @@ impl Ring {
             }
             self.flush_and_wait(1)?;
         }
-    }
-}
-
-impl Drop for Ring {
-    fn drop(&mut self) {
-        // Destructors never fail (AGENTS.md); best-effort teardown.
-        let _ = sys::munmap(self.sqes_mmap, self.sqes_mmap_len);
-        let _ = sys::munmap(self.cq_mmap, self.cq_mmap_len);
-        let _ = sys::munmap(self.sq_mmap, self.sq_mmap_len);
-        let _ = sys::close(self.fd);
     }
 }

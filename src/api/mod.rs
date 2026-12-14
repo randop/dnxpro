@@ -1,7 +1,10 @@
 //! dnxapi: the HTTP REST API server (plan section 12, file `api/mod.rs`).
 //! A separate process that never parses HTTP inside the DNS daemon: it is
-//! a client of the unix control socket. Its own reactor drives the HTTP
-//! listeners and the control client together.
+//! a client of the unix control socket. Hyper serves HTTP/1.1 on the
+//! `io_uring` adapters in `api/http.rs`; this module is the reactor
+//! handler that accepts connections, polls their hyper futures, arms
+//! the slab operations they ask for, and pumps control exchanges
+//! (one in flight at a time, plan section 7.5).
 
 pub mod auth;
 pub mod dto;
@@ -10,17 +13,19 @@ pub mod http;
 pub mod json;
 pub mod problem;
 
-use crate::api::auth::Tokens;
-use crate::api::handlers::{route, Render, Route};
-use crate::io::net::{TcpAcceptPost, TcpRecvPost, TcpSendPost};
+use crate::api::handlers::Render;
+use crate::api::http::{gateway_outcome, render_control, Shared};
+use crate::io::net::TcpAcceptPost;
 use crate::io::reactor::{Handler, HandlerId, Reactor, SlotId};
-use crate::io::uds::client::CtlClientIo;
-use crate::io::uds::frame::{FrameDecoder, MAX_RESPONSE};
+use crate::io::timer::CTL_REQUEST;
+use crate::io::uds::client::{CtlClientIo, ExchangeOutcome};
 use crate::io::IoError;
-use crate::proto::control as ctl;
-use crate::proto::control::{Code, ControlMessage, Request, Response};
+use crate::proto::control::{ControlMessage as _, Response};
+use hyper::http::StatusCode;
 use std::net::SocketAddr;
 use std::path::PathBuf;
+use std::task::{Context, Poll};
+use std::time::Duration;
 
 /// Maximum concurrent HTTP connections (plan section 3.4: 16).
 pub const MAX_CONNS: usize = 16;
@@ -29,7 +34,7 @@ pub const MAX_CONNS: usize = 16;
 const TAG_ACCEPT: u8 = 70;
 const TAG_RECV: u8 = 71;
 const TAG_SEND: u8 = 72;
-const TAG_IDLE: u8 = 73;
+const TAG_TIMER: u8 = 73;
 const TAG_CTL_RECV: u8 = 74;
 const TAG_CTL_SEND: u8 = 75;
 const TAG_DEADLINE: u8 = 76;
@@ -55,8 +60,9 @@ pub struct ApiConfig {
     /// Control socket path.
     pub control_path: PathBuf,
     /// Bearer tokens.
-    pub tokens: Tokens,
-    debug: bool,
+    pub tokens: auth::Tokens,
+    /// Emit per-connection diagnostics to stderr (DNXAPI_DEBUG).
+    pub debug: bool,
 }
 
 impl Default for ApiConfig {
@@ -64,7 +70,7 @@ impl Default for ApiConfig {
         ApiConfig {
             listen: SocketAddr::new(std::net::IpAddr::from([127, 0, 0, 1]), 8080),
             control_path: PathBuf::from("/run/dnxpro/dnxpro.sock"),
-            tokens: Tokens::default(),
+            tokens: auth::Tokens::default(),
             debug: std::env::var_os("DNXAPI_DEBUG").is_some(),
         }
     }
@@ -81,19 +87,13 @@ pub fn run() -> Result<(), ApiError> {
     }
     let mut rt = Reactor::new().map_err(|e| ApiError(e.to_string()))?;
     ApiApp::new(&mut rt, config).map_err(|e| ApiError(e.to_string()))?;
-    let mut running = true;
-    while running {
+    loop {
         rt.run_once()
             .map_err(|e| ApiError(format!("reactor failure: {e}")))?;
-        // The shutdown endpoint flips the shared flag; v1 keeps the loop
-        // until the process is stopped by the supervisor.
-        running = true;
     }
-    Ok(())
 }
 
 fn load_config() -> Result<ApiConfig, ApiError> {
-    use crate::settings::{Row, Value};
     let path = std::env::args().nth(1).unwrap_or_default();
     let path = if path.is_empty() {
         std::env::var_os("DNXAPI_CONFIG")
@@ -102,7 +102,12 @@ fn load_config() -> Result<ApiConfig, ApiError> {
     } else {
         PathBuf::from(path)
     };
-    let (text, trusted) = read_config(&path)?;
+    load_config_from(&path)
+}
+
+fn load_config_from(path: &std::path::Path) -> Result<ApiConfig, ApiError> {
+    use crate::settings::{Row, Value};
+    let (text, trusted) = read_config(path)?;
     let mut config = ApiConfig::default();
     for row in crate::settings::parse(&text).map_err(|e| match e {
         crate::settings::ConfigError::Syntax { line, .. } => {
@@ -154,6 +159,9 @@ fn load_config() -> Result<ApiConfig, ApiError> {
     }
     Ok(config)
 }
+
+/// Reads a config file bounded at 1 MiB; the second element reports
+/// whether the file is root-owned and not writable by group/other.
 fn read_config(path: &std::path::Path) -> Result<(String, bool), ApiError> {
     use std::io::Read;
     use std::os::unix::fs::MetadataExt;
@@ -173,52 +181,82 @@ fn read_config(path: &std::path::Path) -> Result<(String, bool), ApiError> {
     ))
 }
 
-/// One HTTP connection.
-struct Conn {
-    generation: u64,
-    peer: std::net::IpAddr,
-    fd: i32,
-    parser: http::RequestParser,
-    recv: TcpRecvPost,
-    recv_slot: Option<SlotId>,
-    send: TcpSendPost,
-    send_slot: Option<SlotId>,
-    idle_slot: Option<SlotId>,
-    pending_reply: Option<Vec<u8>>,
-    writing: bool,
-    closing: bool,
-    close_after_send: bool,
-    /// The control request this connection is waiting for.
-    waiting: Option<Waiting>,
+fn note(message: &str) {
+    use std::io::Write as _;
+    let _ = writeln!(std::io::stderr(), "dnxapi: {message}");
 }
 
-struct Exchange {
-    idx: usize,
-    generation: u64,
-    id: u64,
-    deadline: SlotId,
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn write_temp_config(tag: &str, text: &str) -> PathBuf {
+        let path = std::env::temp_dir().join(format!(
+            "dnxpro-api-config-test-{tag}-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, text).expect("write temp config");
+        path
+    }
+
+    #[test]
+    fn strict_config_rejects_unknown_keys() {
+        let path = write_temp_config("unknown", "bogus_key = 1\n");
+        let err = load_config_from(&path).expect_err("unknown key rejected");
+        assert!(
+            err.to_string().contains("unknown or invalid API setting"),
+            "error: {err}"
+        );
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn strict_config_rejects_tokens_in_untrusted_file() {
+        let path = write_temp_config("tokens", "admin_tokens = [\"secret\"]\n");
+        let trusted = read_config(&path).expect("readable").1;
+        let result = load_config_from(&path);
+        if trusted {
+            assert!(result.is_ok(), "root-owned protected file may carry tokens");
+        } else {
+            let err = result.expect_err("untrusted token file rejected");
+            assert!(err.to_string().contains("root owned"), "error: {err}");
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn strict_config_parses_listen_and_path() {
+        let path = write_temp_config(
+            "listen",
+            "listen = \"127.0.0.1:18099\"\npath = \"/tmp/test.sock\"\n",
+        );
+        let config = load_config_from(&path).expect("valid config parses");
+        assert_eq!(config.listen.port(), 18099);
+        assert_eq!(config.control_path, PathBuf::from("/tmp/test.sock"));
+        let _ = std::fs::remove_file(path);
+    }
 }
-struct Waiting {
-    request: Request,
-    render: Render,
+
+/// One HTTP connection: the hyper future plus the slab/timer handles the
+/// reactor needs between polls.
+struct Conn {
+    fd: i32,
+    io: http::IoShared,
+    timer: http::ConnTimer,
+    future: http::ConnFuture,
 }
 
 /// The API application handler.
 pub struct ApiApp {
     owner: HandlerId,
-    config: ApiConfig,
     accept: TcpAcceptPost,
     conns: Vec<Option<Conn>>,
+    /// Slabs of closed connections whose ring operations are still in
+    /// flight; kept alive until their CQEs are reaped (rule 3).
+    retired: Vec<http::IoShared>,
     ctl: CtlClientIo,
-    ctl_decoder: FrameDecoder,
-    /// Connection whose control request is in flight (one at a time,
-    /// plan section 7.5: one in-flight request per control connection).
-    ctl_inflight: Option<Exchange>,
-    lost: bool,
-    failures: std::collections::BTreeMap<std::net::IpAddr, (std::time::Instant, u32)>,
-    /// Queued connections waiting for the control socket.
-    ctl_queue: Vec<usize>,
-    seq: u64,
+    shared: Shared,
+    debug: bool,
 }
 
 impl ApiApp {
@@ -233,16 +271,12 @@ impl ApiApp {
             .map_err(|e| IoError::Ring(format!("control socket: {e}")))?;
         let mut app = ApiApp {
             owner: 0,
-            config,
             accept,
             conns: (0..MAX_CONNS).map(|_| None).collect(),
+            retired: Vec::new(),
             ctl,
-            ctl_decoder: FrameDecoder::new(),
-            ctl_inflight: None,
-            ctl_queue: Vec::new(),
-            seq: 1,
-            lost: false,
-            failures: Default::default(),
+            shared: Shared::new(config.tokens),
+            debug: config.debug,
         };
         let owner = rt.reserve_handler();
         app.owner = owner;
@@ -252,345 +286,187 @@ impl ApiApp {
         Ok(())
     }
 
-    fn handle_request(&mut self, rt: &mut Reactor, conn_idx: usize, request: http::Request) {
-        let auth = self.config.tokens.check(request.header("authorization"));
-        if !matches!(auth, auth::AuthVerdict::Granted(_)) {
-            let Some(peer) = self
-                .conns
-                .get(conn_idx)
-                .and_then(Option::as_ref)
-                .map(|c| c.peer)
-            else {
+    /// Polls one connection future once, then arms whatever it asked
+    /// for (recv, send, timer) and closes it if hyper finished.
+    fn drive_conn(&mut self, rt: &mut Reactor, idx: usize) {
+        let ready = {
+            let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) else {
                 return;
             };
-            let now = std::time::Instant::now();
-            self.failures
-                .retain(|_, (start, _)| now.duration_since(*start).as_secs() < 60);
-            if self.failures.len() >= 1024 && !self.failures.contains_key(&peer) || {
-                let entry = self.failures.entry(peer).or_insert((now, 0));
-                entry.1 = entry.1.saturating_add(1);
-                entry.1 > 10
-            } {
-                self.reply_static(
-                    rt,
-                    conn_idx,
-                    429,
-                    "Too Many Requests",
-                    problem::problem(429, "Too Many Requests", "authentication failure limit", ""),
-                );
-                return;
-            }
-        }
-        let route = route(&request, &auth);
-        match route {
-            Route::Static {
-                status,
-                reason,
-                body,
-            } => {
-                self.reply_static(rt, conn_idx, status, reason, body);
-            }
-            Route::Control { request, render } => {
-                self.submit_ctl(rt, conn_idx, request, render);
-            }
-        }
-    }
-
-    fn reply_static(
-        &mut self,
-        rt: &mut Reactor,
-        conn_idx: usize,
-        status: u16,
-        reason: &'static str,
-        body: Vec<u8>,
-    ) {
-        let content_type = if body.is_empty() {
-            "text/plain"
-        } else {
-            "application/problem+json"
+            let waker = http::noop_waker();
+            let mut cx = Context::from_waker(&waker);
+            matches!(conn.future.as_mut().poll(&mut cx), Poll::Ready(_))
         };
-        let response = http::response(status, reason, content_type, &body, false);
-        if let Some(conn) = self.conns.get_mut(conn_idx).and_then(|c| c.as_mut()) {
-            conn.pending_reply = Some(response);
+        if ready {
+            self.close_conn(rt, idx);
+            return;
         }
-        self.post_reply(rt, conn_idx);
+        let (io, timer) = match self.conns.get(idx).and_then(|c| c.as_ref()) {
+            Some(conn) => (conn.io.clone(), conn.timer.clone()),
+            None => return,
+        };
+        let armed = {
+            let mut inner = io.borrow_mut();
+            inner
+                .arm_recv_if_idle(rt, self.owner, TAG_RECV)
+                .and_then(|_| inner.arm_send_if_idle(rt, self.owner, TAG_SEND))
+                .map(|_| ())
+        };
+        if armed.is_err() || timer.arm_pending(rt, self.owner, TAG_TIMER).is_err() {
+            self.close_conn(rt, idx);
+            return;
+        }
+        // The poll may have registered a control exchange; submit it now
+        // rather than waiting for an unrelated completion.
+        self.pump_ctl(rt);
     }
 
-    fn submit_ctl(&mut self, rt: &mut Reactor, conn_idx: usize, request: Request, render: Render) {
-        if let Some(conn) = self.conns.get_mut(conn_idx).and_then(|c| c.as_mut()) {
-            conn.waiting = Some(Waiting { request, render });
+    /// Polls every live connection and pumps the control socket.
+    fn drive_all(&mut self, rt: &mut Reactor) {
+        for idx in 0..MAX_CONNS {
+            if self.conns.get(idx).is_some_and(|c| c.is_some()) {
+                self.drive_conn(rt, idx);
+            }
         }
-        // Every waiting connection enters the queue; `send_next_ctl`
-        // picks it up immediately when no request is in flight.
-        self.ctl_queue.push(conn_idx);
-        if self.ctl_inflight.is_none() {
-            self.send_next_ctl(rt);
-        }
+        self.pump_ctl(rt);
     }
 
-    fn send_next_ctl(&mut self, rt: &mut Reactor) {
-        while self.ctl_inflight.is_none()
-            && (!self.ctl.sending() || self.lost)
-            && !self.ctl_queue.is_empty()
-        {
-            let idx = self.ctl_queue.remove(0);
-            let Some(conn) = self
-                .conns
-                .get_mut(idx)
-                .and_then(Option::as_mut)
-                .filter(|c| !c.closing)
-            else {
+    /// Submits the next queued control exchange when none is in flight,
+    /// arming its 5 s deadline. A lost control socket or a send failure
+    /// completes exchanges with a 502 and moves on.
+    fn pump_ctl(&mut self, rt: &mut Reactor) {
+        while let Some((id, mut request)) = self.shared.take_next() {
+            if self.shared.is_lost() {
+                self.shared
+                    .complete_inflight(gateway_outcome(StatusCode::BAD_GATEWAY));
+                continue;
+            }
+            request.request_id = id;
+            let Ok(deadline) = rt.arm_timeout(CTL_REQUEST, TAG_DEADLINE, self.owner) else {
+                self.shared
+                    .complete_inflight(gateway_outcome(StatusCode::BAD_GATEWAY));
                 continue;
             };
-            let Some(waiting) = conn.waiting.as_mut() else {
-                continue;
-            };
-            let id = self.seq;
-            self.seq = self.seq.wrapping_add(1);
-            waiting.request.request_id = id;
+            self.shared.set_inflight_deadline(deadline);
             let mut payload = Vec::new();
-            if self.config.debug {
-                note(&format!("control request {id} for connection {idx}"));
-            }
-            if self.lost {
-                self.gateway(rt, idx, 502);
-                continue;
-            }
-            let Ok(deadline) =
-                rt.arm_timeout(crate::io::timer::CTL_REQUEST, TAG_DEADLINE, self.owner)
-            else {
-                self.gateway(rt, idx, 502);
-                continue;
-            };
-            if waiting.request.encode(&mut payload).is_ok()
+            let sent = request.encode(&mut payload).is_ok()
                 && self
                     .ctl
                     .send_request(rt, &payload, self.owner, TAG_CTL_SEND)
-                    .is_ok()
-            {
-                self.ctl_inflight = Some(Exchange {
-                    idx,
-                    generation: conn.generation,
-                    id,
-                    deadline,
-                });
+                    .is_ok();
+            if sent {
+                if self.debug {
+                    note(&format!("control request {id} submitted"));
+                }
                 return;
             }
-            let _ = rt.cancel(deadline);
-            self.gateway(rt, idx, 502);
-        }
-    }
-    fn gateway(&mut self, rt: &mut Reactor, idx: usize, status: u16) {
-        let title = if status == 504 {
-            "Gateway Timeout"
-        } else {
-            "Bad Gateway"
-        };
-        if let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) {
-            conn.waiting = None;
-            conn.close_after_send = true;
-            conn.pending_reply = Some(http::response(
-                status,
-                title,
-                "application/problem+json",
-                &problem::problem(status, title, "control socket failure", ""),
-                true,
-            ));
-        }
-        self.post_reply(rt, idx);
-    }
-    fn fail_exchange(&mut self, rt: &mut Reactor, status: u16) {
-        if let Some(x) = self.ctl_inflight.take() {
-            if status != 504 {
-                let _ = rt.cancel(x.deadline);
+            if let Some(slot) = self.shared.take_inflight_deadline() {
+                let _ = rt.cancel(slot);
             }
-            if self
-                .conns
-                .get(x.idx)
-                .and_then(Option::as_ref)
-                .is_some_and(|c| !c.closing && c.generation == x.generation)
-            {
-                self.gateway(rt, x.idx, status);
-            }
-        }
-        self.send_next_ctl(rt);
-    }
-    fn on_ctl_frame(&mut self, rt: &mut Reactor, frame: &[u8]) {
-        let Ok(response) = Response::decode(frame) else {
-            self.fail_exchange(rt, 502);
-            return;
-        };
-        let Some(x) = self.ctl_inflight.as_ref() else {
-            return;
-        };
-        if x.id != response.request_id {
-            return;
-        }
-        let idx = x.idx;
-        let generation = x.generation;
-        let _ = rt.cancel(x.deadline);
-        self.ctl_inflight = None;
-        if let Some(conn) = self
-            .conns
-            .get_mut(idx)
-            .and_then(Option::as_mut)
-            .filter(|c| !c.closing && c.generation == generation)
-        {
-            if let Some(waiting) = conn.waiting.take() {
-                let (status, reason) = match response.status.code.as_known() {
-                    Some(Code::OK) => (200, "OK"),
-                    Some(Code::INVALID_ARGUMENT) => (400, "Bad Request"),
-                    Some(Code::NOT_FOUND) => (404, "Not Found"),
-                    Some(Code::ALREADY_EXISTS) => (409, "Conflict"),
-                    Some(Code::PERMISSION_DENIED) => (403, "Forbidden"),
-                    Some(Code::RESOURCE_EXHAUSTED) => (429, "Too Many Requests"),
-                    Some(Code::FAILED_PRECONDITION) => (412, "Precondition Failed"),
-                    Some(Code::UNAVAILABLE) => (503, "Service Unavailable"),
-                    Some(Code::UNSUPPORTED_VERSION) => (505, "Version Not Supported"),
-                    _ => (500, "Internal Server Error"),
-                };
-                let (kind, body) = if status == 200 {
-                    (
-                        "application/json",
-                        render_response(&response, waiting.render).into_bytes(),
-                    )
-                } else {
-                    (
-                        "application/problem+json",
-                        problem::problem(status, reason, &response.status.message, ""),
-                    )
-                };
-                conn.pending_reply = Some(http::response(status, reason, kind, &body, false));
-                self.post_reply(rt, idx);
-            }
-        }
-        self.send_next_ctl(rt);
-    }
-    fn post_reply(&mut self, rt: &mut Reactor, conn_idx: usize) {
-        let Some(conn) = self.conns.get_mut(conn_idx).and_then(|c| c.as_mut()) else {
-            return;
-        };
-        if conn.closing || conn.writing {
-            return;
-        }
-        let Some(reply) = conn.pending_reply.take() else {
-            return;
-        };
-        match conn.send.send(rt, conn.fd, &reply, self.owner, TAG_SEND) {
-            Ok(slot) => {
-                conn.writing = true;
-                conn.send_slot = Some(slot);
-            }
-            Err(_) => {
-                self.close_conn(rt, conn_idx);
-            }
+            self.shared
+                .complete_inflight(gateway_outcome(StatusCode::BAD_GATEWAY));
         }
     }
 
-    fn close_conn(&mut self, rt: &mut Reactor, idx: usize) {
-        self.ctl_queue.retain(|i| *i != idx);
-        let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) else {
-            return;
-        };
-        if !conn.closing {
-            conn.closing = true;
-            for slot in [conn.idle_slot.take(), conn.recv_slot, conn.send_slot]
-                .into_iter()
-                .flatten()
-            {
+    /// Fails the in-flight exchange (502 or 504), cancels its deadline
+    /// unless it already fired, and drives the waiters.
+    fn fail_exchange(&mut self, rt: &mut Reactor, status: StatusCode) {
+        if let Some(slot) = self.shared.take_inflight_deadline() {
+            if status != StatusCode::GATEWAY_TIMEOUT {
                 let _ = rt.cancel(slot);
             }
         }
-        if conn.recv_slot.is_none() && conn.send_slot.is_none() {
-            let _ = rt.close_fd(conn.fd);
-            if let Some(entry) = self.conns.get_mut(idx) {
-                *entry = None;
-            }
+        if self.shared.has_inflight() {
+            self.shared.complete_inflight(gateway_outcome(status));
+            self.drive_all(rt);
         }
     }
-}
 
-impl Waiting {
-    #[expect(
-        dead_code,
-        reason = "helper fn payload_of is unused in the api feature build"
-    )]
-    fn payload_of(&self) -> Vec<u8> {
-        let mut out = Vec::new();
-        let _ = self.request.encode(&mut out);
-        out
+    fn on_ctl_frame(&mut self, rt: &mut Reactor, frame: &[u8]) {
+        let Ok(response) = Response::decode(frame) else {
+            self.fail_exchange(rt, StatusCode::BAD_GATEWAY);
+            return;
+        };
+        let Some(id) = self.shared.inflight_id() else {
+            return;
+        };
+        if id != response.request_id {
+            return;
+        }
+        if let Some(slot) = self.shared.take_inflight_deadline() {
+            let _ = rt.cancel(slot);
+        }
+        let render = self.shared.inflight_render().unwrap_or(Render::Empty);
+        let (status, content_type, body) = render_control(&response, render);
+        self.shared.complete_inflight(http::CtlOutcome {
+            status,
+            content_type,
+            body,
+        });
+        self.drive_all(rt);
+    }
+
+    fn close_conn(&mut self, rt: &mut Reactor, idx: usize) {
+        let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.take()) else {
+            return;
+        };
+        let (fd, io) = (conn.fd, conn.io.clone());
+        let (recv_slot, send_slot) = {
+            let inner = io.borrow();
+            (inner.recv_slot(), inner.send_slot())
+        };
+        // Cancel first: the slab buffers stay owned by the kernel until
+        // their CQEs arrive, so the slab retires to the graveyard list
+        // instead of being dropped with the future (rule 3).
+        if let Some(slot) = recv_slot {
+            let _ = rt.cancel(slot);
+        }
+        if let Some(slot) = send_slot {
+            let _ = rt.cancel(slot);
+        }
+        if recv_slot.is_some() || send_slot.is_some() {
+            self.retired.push(io);
+        }
+        let _ = rt.close_fd(fd);
+        // `conn` (and its hyper future) drops here; nothing it owned is
+        // referenced by an in-flight operation any more.
+    }
+
+    fn prune_retired(&mut self) {
+        self.retired.retain(|io| {
+            let inner = io.borrow();
+            inner.recv_slot().is_some() || inner.send_slot().is_some()
+        });
     }
 }
 
-/// Renders a control response into JSON text by its typed body.
-fn render_response(response: &Response, render: Render) -> String {
-    let body = response.body.as_ref();
-    match render {
-        Render::Status => match body {
-            Some(ctl::response::Body::StatusRsp(body)) => dto::status_to_json(body),
-            _ => String::new(),
-        },
-        Render::Stats => match body {
-            Some(ctl::response::Body::Stats(body)) => dto::stats_to_json(body),
-            _ => String::new(),
-        },
-        Render::Cache => match body {
-            Some(ctl::response::Body::Cache(body)) => dto::cache_stat_to_json(body),
-            _ => String::new(),
-        },
-        Render::ZoneList => match body {
-            Some(ctl::response::Body::Zone(body)) => dto::zones_to_json(body),
-            _ => String::new(),
-        },
-        Render::RecordList => match body {
-            Some(ctl::response::Body::Record(body)) => dto::records_to_json(body),
-            _ => String::new(),
-        },
-        Render::UpstreamList => match body {
-            Some(ctl::response::Body::Upstream(body)) => dto::upstreams_to_json(body),
-            _ => String::new(),
-        },
-        Render::Query => match body {
-            Some(ctl::response::Body::Query(body)) => dto::query_to_json(body),
-            _ => String::new(),
-        },
-        Render::Config => match body {
-            Some(ctl::response::Body::Config(body)) => dto::config_to_json(body),
-            _ => String::new(),
-        },
-        Render::Empty => String::new(),
-    }
-}
+/// Handler wrapper.
+struct AppBox(ApiApp);
 
 impl Handler for AppBox {
     fn on_complete(&mut self, rt: &mut Reactor, slot: SlotId, tag: u8, res: i32, _flags: u32) {
         let app = &mut self.0;
         match tag {
             TAG_ACCEPT => app.on_accept(rt, res),
-            TAG_RECV => app.on_recv(rt, slot, res),
-            TAG_SEND => app.on_send(rt, slot, res),
-            TAG_IDLE => app.on_idle(slot, rt),
-            TAG_CTL_RECV => app.on_ctl_recv(rt, slot, res),
+            TAG_RECV => app.on_conn_recv(rt, slot, res),
+            TAG_SEND => app.on_conn_send(rt, slot, res),
+            TAG_TIMER => app.on_conn_timer(rt, slot),
+            TAG_CTL_RECV => app.on_ctl_recv(rt, res),
             TAG_CTL_SEND => {
                 if app.ctl.sent(slot) {
                     if res <= 0 {
-                        app.lost = true;
-                        app.fail_exchange(rt, 502);
+                        app.shared.mark_lost();
+                        app.fail_exchange(rt, StatusCode::BAD_GATEWAY);
                     } else {
-                        app.send_next_ctl(rt);
+                        app.pump_ctl(rt);
                     }
                 }
             }
-            TAG_DEADLINE
-                if app
-                    .ctl_inflight
-                    .as_ref()
-                    .is_some_and(|x| x.deadline == slot) =>
-            {
+            TAG_DEADLINE if app.shared.inflight_deadline_is(slot) => {
                 if app.ctl.sending() {
-                    app.lost = true;
+                    app.shared.mark_lost();
                 }
-                app.fail_exchange(rt, 504);
+                app.fail_exchange(rt, StatusCode::GATEWAY_TIMEOUT);
             }
             TAG_RETRY => app.rearm_accept(rt, 0),
             _ => {}
@@ -602,21 +478,19 @@ impl Handler for AppBox {
     }
 }
 
-/// Handler wrapper.
-struct AppBox(ApiApp);
-
 impl ApiApp {
     fn rearm_accept(&mut self, rt: &mut Reactor, res: i32) {
         if res == -libc::EMFILE || self.accept.arm(rt, self.owner, TAG_ACCEPT).is_err() {
             note("accept unavailable; retrying");
             if rt
-                .arm_timeout(std::time::Duration::from_millis(100), TAG_RETRY, self.owner)
+                .arm_timeout(Duration::from_millis(100), TAG_RETRY, self.owner)
                 .is_err()
             {
                 note("cannot schedule accept retry");
             }
         }
     }
+
     fn on_accept(&mut self, rt: &mut Reactor, res: i32) {
         let (fd, peer) = self.accept.complete(res);
         self.rearm_accept(rt, res);
@@ -627,37 +501,24 @@ impl ApiApp {
             let _ = rt.close_fd(fd);
             return;
         };
-        self.seq = self.seq.wrapping_add(1);
+        let peer_ip = peer.ip();
         match self.conns.iter().position(|c| c.is_none()) {
             Some(idx) => {
-                let mut conn = Conn {
-                    generation: self.seq,
-                    peer: peer.ip(),
+                let io = http::new_io(fd);
+                let timer = http::ConnTimer::new();
+                let future = http::serve_connection(
+                    http::ConnIo::new(io.clone()),
+                    self.shared.clone(),
+                    timer.clone(),
+                    peer_ip,
+                );
+                self.conns[idx] = Some(Conn {
                     fd,
-                    parser: http::RequestParser::default(),
-                    recv: TcpRecvPost::new(),
-                    recv_slot: None,
-                    send: TcpSendPost::new(),
-                    send_slot: None,
-                    idle_slot: None,
-                    pending_reply: None,
-                    writing: false,
-                    closing: false,
-                    close_after_send: false,
-                    waiting: None,
-                };
-                if let Ok(sl) = conn.recv.arm(rt, fd, 4096, self.owner, TAG_RECV) {
-                    conn.recv_slot = Some(sl);
-                } else {
-                    let _ = rt.close_fd(fd);
-                    return;
-                }
-                if let Ok(sl) = rt.arm_timeout(crate::io::timer::CONN_IDLE, TAG_IDLE, self.owner) {
-                    conn.idle_slot = Some(sl);
-                }
-                if let Some(entry) = self.conns.get_mut(idx) {
-                    *entry = Some(conn);
-                }
+                    io,
+                    timer,
+                    future,
+                });
+                self.drive_conn(rt, idx);
             }
             None => {
                 let _ = rt.close_fd(fd);
@@ -665,139 +526,97 @@ impl ApiApp {
         }
     }
 
-    fn on_recv(&mut self, rt: &mut Reactor, slot: SlotId, res: i32) {
-        if self.config.debug {
-            note(&format!("api recv completion: slot={slot} res={res}"));
-        }
-        let Some(idx) = self
-            .conns
-            .iter()
-            .position(|c| c.as_ref().is_some_and(|conn| conn.recv_slot == Some(slot)))
-        else {
-            return;
-        };
-        if let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) {
-            conn.recv_slot = None;
-            if conn.closing {
-                self.close_conn(rt, idx);
-                return;
-            }
-        }
-        if res <= 0 {
-            self.close_conn(rt, idx);
-            return;
-        }
-        let data: Vec<u8> = {
-            let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) else {
-                return;
+    fn on_conn_recv(&mut self, rt: &mut Reactor, slot: SlotId, res: i32) {
+        for idx in 0..MAX_CONNS {
+            let hit = match self.conns.get(idx).and_then(|c| c.as_ref()) {
+                Some(conn) => conn.io.borrow_mut().on_recv_complete(slot, res),
+                None => false,
             };
-            let data = conn.recv.completed(res).to_vec();
-            if let Ok(new_slot) = conn.recv.arm(rt, conn.fd, 4096, self.owner, TAG_RECV) {
-                conn.recv_slot = Some(new_slot);
-            } else {
-                self.close_conn(rt, idx);
-                return;
-            }
-            data
-        };
-        let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) else {
-            return;
-        };
-        // One request at a time: park new input while a reply is pending.
-        if conn.waiting.is_some() || conn.writing || conn.pending_reply.is_some() {
-            return;
-        }
-        match conn.parser.feed(&data) {
-            Ok(Some(request)) => {
-                self.handle_request(rt, idx, request);
-                if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) {
-                    if let Some(old) = conn.idle_slot.take() {
-                        let _ = rt.cancel(old);
-                    }
-                    if let Ok(sl) =
-                        rt.arm_timeout(crate::io::timer::CONN_IDLE, TAG_IDLE, self.owner)
-                    {
-                        conn.idle_slot = Some(sl);
-                    }
-                }
-            }
-            Ok(None) => {}
-            Err(_) => {
-                let response = http::response(
-                    400,
-                    "Bad Request",
-                    "application/problem+json",
-                    &problem::problem(400, "Bad Request", "malformed HTTP", ""),
-                    true,
-                );
-                if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) {
-                    conn.close_after_send = true;
-                    conn.pending_reply = Some(response);
-                }
-                self.post_reply(rt, idx);
-            }
-        }
-    }
-
-    fn on_send(&mut self, rt: &mut Reactor, slot: SlotId, res: i32) {
-        let Some(idx) = self
-            .conns
-            .iter()
-            .position(|c| c.as_ref().is_some_and(|c| c.send_slot == Some(slot)))
-        else {
-            return;
-        };
-        if let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) {
-            conn.send_slot = None;
-            conn.writing = false;
-            if conn.closing || res <= 0 || conn.close_after_send {
-                self.close_conn(rt, idx);
+            if hit {
+                self.drive_conn(rt, idx);
                 return;
             }
         }
-        self.post_reply(rt, idx);
-    }
-
-    fn on_idle(&mut self, slot: SlotId, rt: &mut Reactor) {
-        if let Some(idx) = self
-            .conns
-            .iter()
-            .position(|c| c.as_ref().is_some_and(|conn| conn.idle_slot == Some(slot)))
-        {
-            self.close_conn(rt, idx);
+        // Retired slab: record the completion and prune when drained.
+        let mut found = false;
+        for io in &self.retired {
+            if io.borrow_mut().on_recv_complete(slot, res) {
+                found = true;
+            }
+        }
+        if found {
+            self.prune_retired();
         }
     }
 
-    fn on_ctl_recv(&mut self, rt: &mut Reactor, _slot: SlotId, res: i32) {
+    fn on_conn_send(&mut self, rt: &mut Reactor, slot: SlotId, res: i32) {
+        for idx in 0..MAX_CONNS {
+            let hit = match self.conns.get(idx).and_then(|c| c.as_ref()) {
+                Some(conn) => conn.io.borrow_mut().on_send_complete(slot, res),
+                None => false,
+            };
+            if hit {
+                self.drive_conn(rt, idx);
+                return;
+            }
+        }
+        let mut found = false;
+        for io in &self.retired {
+            if io.borrow_mut().on_send_complete(slot, res) {
+                found = true;
+            }
+        }
+        if found {
+            self.prune_retired();
+        }
+    }
+
+    fn on_conn_timer(&mut self, rt: &mut Reactor, slot: SlotId) {
+        for idx in 0..MAX_CONNS {
+            let hit = match self.conns.get(idx).and_then(|c| c.as_ref()) {
+                Some(conn) => conn.timer.complete_slot(slot),
+                None => false,
+            };
+            if hit {
+                self.drive_conn(rt, idx);
+                return;
+            }
+        }
+        // Timer of a closed connection: the sleep was dropped with its
+        // future, the armed timeout simply expires here.
+    }
+
+    fn on_ctl_recv(&mut self, rt: &mut Reactor, res: i32) {
         let bytes = self.ctl.completed(res);
+        if self.debug {
+            note(&format!(
+                "control receive completion: {} bytes",
+                bytes.len()
+            ));
+        }
         if bytes.is_empty() {
-            self.lost = true;
+            self.shared.mark_lost();
             note("control socket lost; restart required");
-            self.fail_exchange(rt, 502);
+            self.fail_exchange(rt, StatusCode::BAD_GATEWAY);
             return;
         }
-        let mut input = bytes.as_slice();
+        let mut input: &[u8] = &bytes;
         loop {
-            match self.ctl_decoder.feed(input, MAX_RESPONSE) {
-                Ok(Some(frame)) => self.on_ctl_frame(rt, &frame),
-                Ok(None) => break,
-                Err(_) => {
-                    self.lost = true;
-                    self.fail_exchange(rt, 502);
+            match self.ctl.feed(input) {
+                ExchangeOutcome::Frame(frame) => self.on_ctl_frame(rt, &frame),
+                ExchangeOutcome::Pending => break,
+                ExchangeOutcome::Oversize => {
+                    self.shared.mark_lost();
+                    self.fail_exchange(rt, StatusCode::BAD_GATEWAY);
                     return;
                 }
             }
             input = &[];
         }
-        if !self.lost && self.ctl.rearm_recv(rt, self.owner, TAG_CTL_RECV).is_err() {
-            self.lost = true;
+        if !self.shared.is_lost() && self.ctl.rearm_recv(rt, self.owner, TAG_CTL_RECV).is_err() {
+            self.shared.mark_lost();
             note("control receive unavailable");
-            self.fail_exchange(rt, 502);
+            self.fail_exchange(rt, StatusCode::BAD_GATEWAY);
         }
     }
-}
-
-fn note(message: &str) {
-    use std::io::Write as _;
-    let _ = writeln!(std::io::stderr(), "dnxapi: {message}");
 }

@@ -1,15 +1,33 @@
 //! Route dispatch: HTTP method+path -> control request (plan section 12,
 //! `api/handlers.rs`). The handlers build the typed control message; the
 //! app in `api/mod.rs` performs the exchange and maps the reply to JSON.
+//!
+//! The router is deliberately hyper-agnostic: it sees a borrowed
+//! [`RequestView`] view (method, path, query, body) that `api/http.rs`
+//! fills from hyper's request parts, so the routing rules stay unit
+//! testable without sockets.
 
 use crate::api::auth::{AuthVerdict, Scope};
-use crate::api::http::Request as HttpRequest;
 use crate::api::json;
 use crate::proto::control as ctl;
 use crate::proto::control::{
     request, CacheRequest, QueryRequest, RecordDelete, RecordList, RecordPut, RecordRequest,
     Request, ShutdownRequest, StatsRequest, StatusRequest, ZoneDelete, ZonePut, ZoneRequest,
 };
+use hyper::http::StatusCode;
+
+/// One HTTP request as the router sees it (borrowed hyper parts).
+#[derive(Debug, Clone, Copy)]
+pub struct RequestView<'a> {
+    /// HTTP method text (`GET`, `PUT`, ...).
+    pub method: &'a str,
+    /// Request target path (query stripped, still percent-encoded).
+    pub target_path: &'a str,
+    /// Raw query string (empty when absent).
+    pub query: &'a str,
+    /// Collected request body bytes.
+    pub body: &'a [u8],
+}
 
 /// What one route decided.
 #[derive(Debug)]
@@ -17,9 +35,7 @@ pub enum Route {
     /// Serve a static response directly (auth problems, 405s).
     Static {
         /// HTTP status.
-        status: u16,
-        /// Reason phrase.
-        reason: &'static str,
+        status: StatusCode,
         /// Body (problem+json or empty).
         body: Vec<u8>,
     },
@@ -58,12 +74,12 @@ pub enum Render {
 
 /// Authorize and route one request.
 #[must_use]
-pub fn route(request: &HttpRequest, auth: &AuthVerdict) -> Route {
+pub fn route(request: &RequestView<'_>, auth: &AuthVerdict) -> Route {
     if denied(auth, Scope::Read) {
         return auth_denied(auth);
     }
-    let path = percent_decode(request.path());
-    let method = request.method.as_str();
+    let path = percent_decode(request.target_path);
+    let method = request.method;
     match (method, path.as_str()) {
         ("GET", "/status") => read_route(auth, StatusRequest::default().into(), Render::Status),
         ("GET", "/stats") => read_route(auth, StatsRequest::default().into(), Render::Stats),
@@ -118,27 +134,34 @@ pub fn route(request: &HttpRequest, auth: &AuthVerdict) -> Route {
                 (_, ["", "zones", "", ..]) | (_, ["", "zones", _, "records", ""]) => {
                     bad_request("zone and record name required")
                 }
-                ("PUT", ["", "zones", zone]) => zone_put(request, zone, auth),
+                ("PUT", ["", "zones", zone]) => zone_put(request.body, zone, auth),
                 ("DELETE", ["", "zones", zone]) => zone_delete(zone, auth),
                 ("GET", ["", "zones", zone, "records"]) => records_list(zone, auth),
                 ("PUT", ["", "zones", zone, "records", name]) => {
-                    record_put(request, zone, name, auth)
+                    record_put(request.body, zone, name, auth)
                 }
                 ("DELETE", ["", "zones", zone, "records", name]) => {
-                    record_delete(request, zone, name, auth)
+                    record_delete(request.query, zone, name, auth)
                 }
-                _ => Route::Static {
-                    status: 404,
-                    reason: "Not Found",
-                    body: crate::api::problem::problem(
-                        404,
-                        "Not Found",
-                        "unknown route; see docs/openapi.yaml",
-                        &path,
-                    ),
-                },
+                _ => problem_route(
+                    StatusCode::NOT_FOUND,
+                    "unknown route; see docs/openapi.yaml",
+                    &path,
+                ),
             }
         }
+    }
+}
+
+fn problem_route(status: StatusCode, detail: &str, instance: &str) -> Route {
+    Route::Static {
+        status,
+        body: crate::api::problem::problem(
+            status.as_u16(),
+            status.canonical_reason().unwrap_or("Error"),
+            detail,
+            instance,
+        ),
     }
 }
 
@@ -180,25 +203,20 @@ fn denied(auth: &AuthVerdict, need: Scope) -> bool {
 
 fn auth_denied(auth: &AuthVerdict) -> Route {
     let (status, detail) = match auth {
-        AuthVerdict::Missing => (401, "Authorization header required"),
-        AuthVerdict::Invalid => (401, "invalid bearer token"),
-        AuthVerdict::Granted(_) => (403, "token scope insufficient"),
+        AuthVerdict::Missing => (StatusCode::UNAUTHORIZED, "Authorization header required"),
+        AuthVerdict::Invalid => (StatusCode::UNAUTHORIZED, "invalid bearer token"),
+        AuthVerdict::Granted(_) => (StatusCode::FORBIDDEN, "token scope insufficient"),
     };
-    Route::Static {
-        status,
-        reason: "Unauthorized",
-        body: crate::api::problem::problem(status, "Unauthorized", detail, ""),
-    }
+    problem_route(status, detail, "")
 }
 
-fn query_route(request: &HttpRequest, auth: &AuthVerdict) -> Route {
+fn query_route(request: &RequestView<'_>, auth: &AuthVerdict) -> Route {
     if denied(auth, Scope::Read) {
         return auth_denied(auth);
     }
-    let query = request.query();
     let mut name = String::new();
     let mut rtype = 1u32;
-    for pair in query.split('&') {
+    for pair in request.query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         match key {
             "name" => name = percent_decode(value),
@@ -212,16 +230,11 @@ fn query_route(request: &HttpRequest, auth: &AuthVerdict) -> Route {
         }
     }
     if name.is_empty() || name.len() > 255 {
-        return Route::Static {
-            status: 400,
-            reason: "Bad Request",
-            body: crate::api::problem::problem(
-                400,
-                "Bad Request",
-                "query requires name and optional type",
-                "/query",
-            ),
-        };
+        return problem_route(
+            StatusCode::BAD_REQUEST,
+            "query requires name and optional type",
+            "/query",
+        );
     }
     let body = QueryRequest {
         name,
@@ -234,7 +247,7 @@ fn query_route(request: &HttpRequest, auth: &AuthVerdict) -> Route {
     }
 }
 
-fn zone_put(request: &HttpRequest, zone: &str, auth: &AuthVerdict) -> Route {
+fn zone_put(body_bytes: &[u8], zone: &str, auth: &AuthVerdict) -> Route {
     if denied(auth, Scope::Admin) {
         return auth_denied(auth);
     }
@@ -242,7 +255,7 @@ fn zone_put(request: &HttpRequest, zone: &str, auth: &AuthVerdict) -> Route {
     if zone.is_empty() {
         return bad_request("zone name required");
     }
-    let body = match json::parse(&String::from_utf8_lossy(&request.body)) {
+    let body = match json::parse(&String::from_utf8_lossy(body_bytes)) {
         Ok(value) => value,
         Err(_) => return bad_request("invalid JSON body"),
     };
@@ -303,11 +316,11 @@ fn records_list(zone: &str, auth: &AuthVerdict) -> Route {
     )
 }
 
-fn record_put(request: &HttpRequest, zone: &str, name: &str, auth: &AuthVerdict) -> Route {
+fn record_put(body_bytes: &[u8], zone: &str, name: &str, auth: &AuthVerdict) -> Route {
     if denied(auth, Scope::Admin) {
         return auth_denied(auth);
     }
-    let body = match json::parse(&String::from_utf8_lossy(&request.body)) {
+    let body = match json::parse(&String::from_utf8_lossy(body_bytes)) {
         Ok(value) => value,
         Err(_) => return bad_request("invalid JSON body"),
     };
@@ -356,12 +369,12 @@ fn record_put(request: &HttpRequest, zone: &str, name: &str, auth: &AuthVerdict)
     )
 }
 
-fn record_delete(request: &HttpRequest, zone: &str, name: &str, auth: &AuthVerdict) -> Route {
+fn record_delete(query: &str, zone: &str, name: &str, auth: &AuthVerdict) -> Route {
     if denied(auth, Scope::Admin) {
         return auth_denied(auth);
     }
     let mut rtype = 1u32;
-    for pair in request.query().split('&') {
+    for pair in query.split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         if key == "type" {
             let Some(number) = type_number(&percent_decode(value)) else {
@@ -390,11 +403,7 @@ fn record_delete(request: &HttpRequest, zone: &str, name: &str, auth: &AuthVerdi
 }
 
 fn bad_request(detail: &str) -> Route {
-    Route::Static {
-        status: 400,
-        reason: "Bad Request",
-        body: crate::api::problem::problem(400, "Bad Request", detail, ""),
-    }
+    problem_route(StatusCode::BAD_REQUEST, detail, "")
 }
 
 fn type_number(text: &str) -> Option<u32> {
@@ -441,29 +450,38 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
-#[test]
-fn authorize_before_body_validation_and_reject_invalid_targets() {
-    let read = AuthVerdict::Granted(Scope::Read);
-    let admin = AuthVerdict::Granted(Scope::Admin);
-    for (method, target, auth, expected) in [
-        ("GET", "/query", AuthVerdict::Missing, 401),
-        ("PUT", "/zones/example", read, 403),
-        ("PUT", "/zones/example/records/www", read, 403),
-        ("POST", "/cache/flush", read, 403),
-        ("GET", "/zones//records", admin, 400),
-        ("GET", "/zones/x/records-extra", admin, 404),
-        ("DELETE", "/zones/x/records/name?type=bad", admin, 400),
-        ("GET", "/query?name=x&type=65536", admin, 400),
-    ] {
-        let request = HttpRequest {
-            method: method.into(),
-            target: target.into(),
-            body: b"{".to_vec(),
-            ..HttpRequest::default()
-        };
-        assert!(
-            matches!(route(&request,&auth),Route::Static{status,..} if status==expected),
-            "{method} {target} expected {expected}"
-        );
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn authorize_before_body_validation_and_reject_invalid_targets() {
+        let read = AuthVerdict::Granted(Scope::Read);
+        let admin = AuthVerdict::Granted(Scope::Admin);
+        for (method, target, auth, expected) in [
+            ("GET", "/query", AuthVerdict::Missing, 401),
+            ("PUT", "/zones/example", read, 403),
+            ("PUT", "/zones/example/records/www", read, 403),
+            ("POST", "/cache/flush", read, 403),
+            ("GET", "/zones//records", admin, 400),
+            ("GET", "/zones/x/records-extra", admin, 404),
+            ("DELETE", "/zones/x/records/name?type=bad", admin, 400),
+            ("GET", "/query?name=x&type=65536", admin, 400),
+        ] {
+            let (path, query) = match target.split_once('?') {
+                Some((path, query)) => (path, query),
+                None => (target, ""),
+            };
+            let request = RequestView {
+                method,
+                target_path: path,
+                query,
+                body: b"{",
+            };
+            assert!(
+                matches!(route(&request, &auth), Route::Static { status, .. } if status.as_u16() == expected),
+                "{method} {target} expected {expected}"
+            );
+        }
     }
 }
