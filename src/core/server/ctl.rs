@@ -17,8 +17,6 @@ use crate::io::timer;
 use crate::io::uds::frame::{encode_frame, FrameDecoder, MAX_REQUEST};
 use crate::io::uds::server::{PeerCred, MAX_CONNECTIONS};
 
-/// Group-window timer tag.
-const TAG_FLUSH: u8 = 60;
 use crate::io::IoError;
 use crate::log_info;
 use crate::proto::control as ctl;
@@ -37,15 +35,15 @@ pub const TAG_IDLE: u8 = 53;
 
 /// The embedded control plane.
 pub struct CtlPlane {
+    next_id: u64,
     fd: i32,
     owner: HandlerId,
     path: PathBuf,
-    accept_from: Box<crate::io::net::sockopt::SockStorage>,
-    accept_len: Box<u32>,
     conns: Vec<Option<CtlConn>>,
 }
 
 struct CtlConn {
+    id: u64,
     fd: i32,
     peer: PeerCred,
     decode: FrameDecoder,
@@ -54,8 +52,10 @@ struct CtlConn {
     send: TcpSendPost,
     send_slot: Option<SlotId>,
     idle_slot: Option<SlotId>,
-    pending: Option<Vec<u8>>,
+    pending: std::collections::VecDeque<Vec<u8>>,
+    close_after_send: bool,
     writing: bool,
+    closing: bool,
 }
 
 impl CtlPlane {
@@ -68,44 +68,12 @@ impl CtlPlane {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::remove_file(path);
-        let fd = crate::io::sys::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
-            .map_err(|errno| IoError::Syscall("socket(af_unix)", errno))?;
-        let mut addr: libc::sockaddr_un = unsafe { core::mem::zeroed() };
-        addr.sun_family = libc::AF_UNIX as u16;
-        let addr_bytes = path.as_os_str().as_encoded_bytes();
-        if addr_bytes.len() >= addr.sun_path.len() {
-            let _ = crate::io::sys::close(fd);
-            return Err(IoError::Syscall("socket(af_unix)", libc::ENAMETOOLONG));
-        }
-        let path_bytes: &[libc::c_char] = unsafe {
-            // SAFETY: same bytes, viewed as c_char for the libc struct.
-            core::mem::transmute::<&[u8], &[libc::c_char]>(addr_bytes)
-        };
-        addr.sun_path[..addr_bytes.len()].copy_from_slice(path_bytes);
-        let len = core::mem::size_of::<libc::sockaddr_un>() as u32;
-        crate::io::sys::bind(
-            fd,
-            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
-            len,
-        )
-        .map_err(|errno| {
-            let _ = crate::io::sys::close(fd);
-            IoError::Syscall("bind(ctl)", errno)
-        })?;
-        crate::io::sys::listen(fd, MAX_CONNECTIONS as i32).map_err(|errno| {
-            let _ = crate::io::sys::close(fd);
-            IoError::Syscall("listen(ctl)", errno)
-        })?;
-        crate::io::sys::fchmod(fd, 0o660).map_err(|errno| {
-            let _ = crate::io::sys::close(fd);
-            IoError::Syscall("fchmod(ctl)", errno)
-        })?;
+        let fd = crate::io::sys::control_listener(path, MAX_CONNECTIONS as i32)?;
         Ok(CtlPlane {
+            next_id: 0,
             fd,
             owner: 0,
             path: path.to_path_buf(),
-            accept_from: Box::new(crate::io::net::sockopt::SockStorage::new()),
-            accept_len: Box::new(core::mem::size_of::<libc::sockaddr_storage>() as u32),
             conns: (0..MAX_CONNECTIONS).map(|_| None).collect(),
         })
     }
@@ -126,12 +94,7 @@ impl CtlPlane {
     }
 
     fn arm_accept(&mut self, rt: &mut Reactor) -> Result<(), IoError> {
-        let sqe = crate::io::op::Sqe::accept(
-            self.fd,
-            self.accept_from.as_mut_sockaddr() as *mut libc::sockaddr_storage,
-            (&mut *self.accept_len) as *mut u32,
-            0,
-        );
+        let sqe = crate::io::Sqe::accept(self.fd, std::ptr::null_mut(), std::ptr::null_mut(), 0);
         rt.submit(sqe, TAG_ACCEPT, self.owner).map(|_| ())
     }
 
@@ -173,11 +136,23 @@ impl CtlPlane {
     }
 
     fn close_conn(&mut self, rt: &mut Reactor, idx: usize) {
-        if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.take()) {
-            if let Some(slot) = conn.idle_slot {
+        let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) else {
+            return;
+        };
+        if !conn.closing {
+            conn.closing = true;
+            for slot in [conn.idle_slot.take(), conn.recv_slot, conn.send_slot]
+                .into_iter()
+                .flatten()
+            {
                 let _ = rt.cancel(slot);
             }
+        }
+        if conn.recv_slot.is_none() && conn.send_slot.is_none() {
             let _ = rt.close_fd(conn.fd);
+            if let Some(entry) = self.conns.get_mut(idx) {
+                *entry = None;
+            }
         }
     }
 
@@ -194,7 +169,7 @@ impl CtlPlane {
         match tag {
             TAG_ACCEPT => self.on_accept(rt, shared, metrics, res),
             TAG_RECV => self.on_recv(rt, shared, metrics, slot, res),
-            TAG_SEND => self.on_send(rt, slot),
+            TAG_SEND => self.on_send(rt, slot, res),
             TAG_IDLE => {
                 if let Some(idx) = self
                     .conns
@@ -220,7 +195,9 @@ impl CtlPlane {
             let peer = Self::peercred(res);
             match self.conns.iter().position(|c| c.is_none()) {
                 Some(idx) => {
+                    self.next_id = self.next_id.wrapping_add(1);
                     let mut conn = CtlConn {
+                        id: self.next_id,
                         fd: res,
                         peer,
                         decode: FrameDecoder::new(),
@@ -229,16 +206,23 @@ impl CtlPlane {
                         send: TcpSendPost::new(),
                         send_slot: None,
                         idle_slot: None,
-                        pending: None,
+                        pending: std::collections::VecDeque::new(),
+                        close_after_send: false,
                         writing: false,
+                        closing: false,
                     };
                     if let Ok(sl) = conn.recv.arm(rt, res, 4096, self.owner, TAG_RECV) {
                         conn.recv_slot = Some(sl);
+                    } else {
+                        let _ = rt.close_fd(res);
+                        return self.repost_accept(rt, shared);
                     }
                     if let Ok(sl) = rt.arm_timeout(timer::CONN_IDLE, TAG_IDLE, self.owner) {
                         conn.idle_slot = Some(sl);
                     }
-                    self.conns[idx] = Some(conn);
+                    if let Some(entry) = self.conns.get_mut(idx) {
+                        *entry = Some(conn);
+                    }
                 }
                 None => {
                     // Over the connection cap: shed (plan 7.5).
@@ -246,8 +230,13 @@ impl CtlPlane {
                 }
             }
         }
+        self.repost_accept(rt, shared);
+    }
+
+    fn repost_accept(&mut self, rt: &mut Reactor, shared: &mut Shared) {
         if let Err(e) = self.arm_accept(rt) {
             log_info!(shared.log, "ctl accept re-arm failed: {e}");
+            shared.request_shutdown();
         }
     }
 
@@ -266,6 +255,13 @@ impl CtlPlane {
         else {
             return;
         };
+        if let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) {
+            conn.recv_slot = None;
+            if conn.closing {
+                self.close_conn(rt, idx);
+                return;
+            }
+        }
         if res <= 0 {
             self.close_conn(rt, idx);
             return;
@@ -277,92 +273,80 @@ impl CtlPlane {
             let data = conn.recv.completed(res).to_vec();
             if let Ok(new_slot) = conn.recv.arm(rt, conn.fd, 4096, self.owner, TAG_RECV) {
                 conn.recv_slot = Some(new_slot);
+            } else {
+                self.close_conn(rt, idx);
+                return;
             }
             data
         };
-        let peer = self
-            .conns
-            .get(idx)
-            .and_then(|c| c.as_ref())
-            .map(|conn| conn.peer)
-            .unwrap_or(crate::io::uds::server::PeerCred {
-                uid: u32::MAX,
-                gid: u32::MAX,
-            });
-        let mut response: Option<Response> = None;
-        let mut deferred: Option<ParkedReply> = None;
-        let mut close = false;
-        let conn_fd = self
-            .conns
-            .get(idx)
-            .and_then(|c| c.as_ref())
-            .map(|conn| conn.fd)
-            .unwrap_or(-1);
-        let decoded = {
-            let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) else {
+        let mut chunk = data.as_slice();
+        loop {
+            let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) else {
                 return;
             };
-            conn.decode.feed(&data, MAX_REQUEST)
-        };
-        match decoded {
-            Ok(Some(frame)) => {
-                metrics.ctl_requests += 1;
-                match Request::decode(&frame) {
-                    Ok(request) => {
-                        let role = Self::role_of(&peer, own_uid());
-                        match control::dispatch(shared, &request, role) {
-                            Ok(DispatchOutcome::Immediate(response_ok)) => {
-                                response = Some(response_ok);
-                            }
-                            Ok(DispatchOutcome::Deferred { request_id, kind }) => {
-                                deferred = Some(ParkedReply {
-                                    conn_fd,
-                                    request_id,
-                                    kind,
-                                });
-                                // An interim acknowledgment is not sent;
-                                // the reply follows the commit.
-                            }
-                            Err(code) => {
-                                response =
-                                    Some(ctl::err(request.request_id, code, "request rejected"));
+            if conn.closing || conn.close_after_send || shared.shutdown_requested() {
+                return;
+            }
+            let peer = conn.peer;
+            let conn_fd = conn.fd;
+            let conn_id = conn.id;
+            let decoded = conn.decode.feed(chunk, MAX_REQUEST);
+            chunk = &[];
+            let mut response = None;
+            let mut deferred = None;
+            match decoded {
+                Ok(Some(frame)) => {
+                    metrics.ctl_requests += 1;
+                    match Request::decode(&frame) {
+                        Ok(request) => {
+                            let role = Self::role_of(&peer, own_uid());
+                            match control::dispatch(shared, &request, role) {
+                                Ok(DispatchOutcome::Immediate(response_ok)) => {
+                                    response = Some(Response {
+                                        request_id: request.request_id,
+                                        ..response_ok
+                                    });
+                                }
+                                Ok(DispatchOutcome::Deferred { request_id, kind }) => {
+                                    deferred = Some(ParkedReply {
+                                        conn_fd,
+                                        conn_id,
+                                        request_id,
+                                        kind,
+                                    });
+                                    // An interim acknowledgment is not sent;
+                                    // the reply follows the commit.
+                                }
+                                Err(code) => {
+                                    response = Some(ctl::err(
+                                        request.request_id,
+                                        code,
+                                        "request rejected",
+                                    ));
+                                }
                             }
                         }
-                    }
-                    Err(decode_err) => {
-                        response =
-                            Some(ctl::err(0, Code::INVALID_ARGUMENT, &decode_err.to_string()));
+                        Err(decode_err) => {
+                            response =
+                                Some(ctl::err(0, Code::INVALID_ARGUMENT, &decode_err.to_string()));
+                        }
                     }
                 }
+                Ok(None) => break,
+                Err(_) => {
+                    // Oversized frame: empty reply then close (plan 7.5).
+                    response = Some(ctl::err(0, Code::RESOURCE_EXHAUSTED, "frame too large"));
+                    conn.close_after_send = true;
+                }
             }
-            Ok(None) => {}
-            Err(_) => {
-                // Oversized frame: empty reply then close (plan 7.5).
-                response = Some(ctl::err(0, Code::RESOURCE_EXHAUSTED, "frame too large"));
-                close = true;
-            }
-        }
-        if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) {
             if let Some(reply) = response.take() {
-                let mut framed = Vec::new();
-                let mut payload = Vec::new();
-                if reply.encode(&mut payload).is_ok() {
-                    encode_frame(&payload, &mut framed);
-                    conn.pending = Some(framed);
-                }
+                self.enqueue(rt, idx, &reply);
             }
-        }
-        if let Some(park) = deferred {
-            shared.park_reply(park);
-            // Arm the group window so the batch is flushed and the parked
-            // reply answers after the durable commit (plan section 9.6).
-            if let Ok(slot) =
-                rt.arm_timeout(crate::core::server::FLUSH_WINDOW, TAG_FLUSH, self.owner)
-            {
-                let _ = slot;
+            if let Some(park) = deferred {
+                shared.park_reply(park);
             }
+            self.post_response(rt, idx);
         }
-        self.post_response(rt, idx);
         // Re-arm the idle deadline.
         if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) {
             if let Some(old) = conn.idle_slot.take() {
@@ -372,32 +356,35 @@ impl CtlPlane {
                 conn.idle_slot = Some(sl);
             }
         }
-        if close {
-            self.close_conn(rt, idx);
-        }
     }
 
-    fn on_send(&mut self, rt: &mut Reactor, slot: SlotId) {
-        if let Some(idx) = self
+    fn on_send(&mut self, rt: &mut Reactor, slot: SlotId, res: i32) {
+        let Some(idx) = self
             .conns
             .iter()
-            .position(|c| c.as_ref().is_some_and(|conn| conn.send_slot == Some(slot)))
-        {
-            if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) {
-                conn.writing = false;
+            .position(|c| c.as_ref().is_some_and(|c| c.send_slot == Some(slot)))
+        else {
+            return;
+        };
+        if let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) {
+            conn.send_slot = None;
+            conn.writing = false;
+            if conn.closing || res <= 0 || (conn.close_after_send && conn.pending.is_empty()) {
+                self.close_conn(rt, idx);
+                return;
             }
-            self.post_response(rt, idx);
         }
+        self.post_response(rt, idx);
     }
 
     fn post_response(&mut self, rt: &mut Reactor, idx: usize) {
         let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) else {
             return;
         };
-        if conn.writing {
+        if conn.closing || conn.writing {
             return;
         }
-        let Some(reply) = conn.pending.take() else {
+        let Some(reply) = conn.pending.pop_front() else {
             return;
         };
         match conn.send.send(rt, conn.fd, &reply, self.owner, TAG_SEND) {
@@ -413,30 +400,54 @@ impl CtlPlane {
 
     /// Sends a deferred reply to a parked connection (commit completion
     /// path).
-    pub fn send_deferred(&mut self, rt: &mut Reactor, conn_fd: i32, response: &Response) {
-        let Some(idx) = self
-            .conns
-            .iter()
-            .position(|c| c.as_ref().is_some_and(|conn| conn.fd == conn_fd))
-        else {
+    pub fn send_deferred(&mut self, rt: &mut Reactor, park: &ParkedReply, response: &Response) {
+        let Some(idx) = self.conns.iter().position(|c| {
+            c.as_ref().is_some_and(|conn| {
+                !conn.closing && conn.fd == park.conn_fd && conn.id == park.conn_id
+            })
+        }) else {
             return;
         };
-        let mut payload = Vec::new();
-        if response.encode(&mut payload).is_err() {
-            return;
-        }
-        let mut framed = Vec::with_capacity(payload.len() + 4);
-        encode_frame(&payload, &mut framed);
-        if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) {
-            conn.pending = Some(framed);
-        }
+        self.enqueue(rt, idx, response);
         self.post_response(rt, idx);
     }
-
+    fn enqueue(&mut self, rt: &mut Reactor, idx: usize, response: &Response) {
+        let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) else {
+            return;
+        };
+        if conn.pending.len() >= 8 {
+            self.close_conn(rt, idx);
+            return;
+        }
+        let mut payload = Vec::new();
+        if response.encode(&mut payload).is_err() {
+            payload.clear();
+            if ctl::err(
+                response.request_id,
+                Code::RESOURCE_EXHAUSTED,
+                "response too large",
+            )
+            .encode(&mut payload)
+            .is_err()
+            {
+                self.close_conn(rt, idx);
+                return;
+            }
+        }
+        let mut frame = Vec::new();
+        encode_frame(&payload, &mut frame);
+        conn.pending.push_back(frame);
+    }
+    pub(super) fn has_output(&self) -> bool {
+        self.conns
+            .iter()
+            .flatten()
+            .any(|c| !c.closing && (c.writing || !c.pending.is_empty()))
+    }
     /// Sends an error reply to one parked connection (storage failure).
     pub fn send_deferred_error(&mut self, rt: &mut Reactor, park: &ParkedReply, code: Code) {
         let response = ctl::err(park.request_id, code, "commit failed");
-        self.send_deferred(rt, park.conn_fd, &response);
+        self.send_deferred(rt, park, &response);
     }
 
     /// Closes all connections (shutdown path).
@@ -448,9 +459,7 @@ impl CtlPlane {
 }
 
 fn own_uid() -> u32 {
-    // The daemon's own uid: peers with this uid get the admin role.
-    // SAFETY: `getuid` is a pure process attribute read.
-    u32::try_from(unsafe { libc::getuid() }).unwrap_or(u32::MAX)
+    crate::io::sys::own_uid()
 }
 
 impl Drop for CtlPlane {

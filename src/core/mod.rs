@@ -38,20 +38,25 @@ impl std::error::Error for CoreError {}
 
 /// The config file path: `--config PATH` argument, `DNXPRO_CONFIG`
 /// environment override, or the default device location.
-fn config_path() -> PathBuf {
+fn config_path() -> Result<PathBuf, CoreError> {
     if let Some(arg) = std::env::args().nth(1) {
         if arg == "--config" || arg.starts_with("--config=") {
-            let value = std::env::args().nth(2).unwrap_or_default();
-            return PathBuf::from(value);
+            return arg
+                .strip_prefix("--config=")
+                .map(str::to_owned)
+                .or_else(|| std::env::args().nth(2))
+                .filter(|s| !s.is_empty() && !s.starts_with("--"))
+                .map(PathBuf::from)
+                .ok_or_else(|| CoreError("missing value for --config".into()));
         }
         if !arg.starts_with('-') {
-            return PathBuf::from(arg);
+            return Ok(PathBuf::from(arg));
         }
     }
     if let Some(env) = std::env::var_os("DNXPRO_CONFIG") {
-        return PathBuf::from(env);
+        return Ok(PathBuf::from(env));
     }
-    PathBuf::from("/etc/dnxpro/dnxpro.toml")
+    Ok(PathBuf::from("/etc/dnxpro/dnxpro.toml"))
 }
 
 /// Runs the DNS server daemon.
@@ -60,8 +65,8 @@ fn config_path() -> PathBuf {
 /// Returns a `CoreError` for every startup failure with a diagnostic; the
 /// supervisor restarts the process on runtime failures (plan section 7.8).
 pub fn run() -> Result<(), CoreError> {
-    let path = config_path();
-    let text = match std::fs::read_to_string(&path) {
+    let path = config_path()?;
+    let text = match crate::io::file::read_text(&path) {
         Ok(text) => text,
         Err(error) => {
             return Err(CoreError(format!(
@@ -79,7 +84,10 @@ pub fn run() -> Result<(), CoreError> {
     let missing = report.missing_tier_a();
     if !missing.is_empty() {
         return Err(CoreError(format!(
-            "io_uring tier A unsupported: missing {}",
+            "io_uring tier A unsupported on kernel {}: missing {}",
+            crate::io::file::read_text(Path::new("/proc/sys/kernel/osrelease"))
+                .unwrap_or_else(|_| "unknown".into())
+                .trim(),
             missing.join(", ")
         )));
     }
@@ -104,6 +112,7 @@ pub fn run() -> Result<(), CoreError> {
 
     // Storage worker (T1) with its eventfd wake-up (created here, written
     // by the worker through its own ring).
+    let signals = SignalWaiter::new().map_err(|error| CoreError(error.to_string()))?;
     let storage_event = EventWaiter::new().map_err(|error| CoreError(error.to_string()))?;
     let storage = crate::storage::worker::spawn(
         config.store_path.clone(),
@@ -146,7 +155,6 @@ pub fn run() -> Result<(), CoreError> {
     shared.set_config_path(&path);
     let shared = Rc::new(RefCell::new(shared));
 
-    let signals = SignalWaiter::new().map_err(|error| CoreError(error.to_string()))?;
     let mut rt =
         crate::io::reactor::Reactor::new().map_err(|error| CoreError(error.to_string()))?;
     let _app = server::DnsApp::new(&mut rt, Rc::clone(&shared), signals, storage_event)
@@ -162,27 +170,12 @@ pub fn run() -> Result<(), CoreError> {
     // through `dnxtool status`).
     eprintln!("dnxpro: ready");
 
-    let mut running = true;
-    while running {
-        {
-            let shared = shared.borrow_mut();
-            running = !shared.shutdown_requested();
-        }
-        if !running {
-            break;
-        }
+    while !shared.borrow().drained {
         rt.run_once()
             .map_err(|error| CoreError(format!("reactor failure: {error}")))?;
     }
-
-    log_info!(shared.borrow().log, "shutting down");
-    let mut shared = shared.borrow_mut();
-    let _ = shared.flush_pending();
+    let shared = shared.borrow();
     shared.storage.stop();
-    if shared.storage.drain_completions().is_empty() {
-        // Completions the worker cannot deliver after stop are fine: the
-        // durable generation is committed or not, never half.
-    }
     log_info!(shared.log, "stopped");
     Ok(())
 }

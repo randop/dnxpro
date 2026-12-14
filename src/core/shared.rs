@@ -57,6 +57,8 @@ pub enum ParkedKind {
 pub struct ParkedReply {
     /// Control connection fd to answer.
     pub conn_fd: i32,
+    /// Unique for the lifetime of the originating connection.
+    pub conn_id: u64,
     /// Request id to echo.
     pub request_id: u64,
     /// The deferred response shape.
@@ -117,6 +119,10 @@ pub struct Shared {
     shutdown_requested: bool,
     /// Pending commit batch with parked replies (group window).
     pending: Option<PendingCommit>,
+    submitted: Option<PendingCommit>,
+    awaiting_publication: bool,
+    unpublished: Option<crate::storage::Snapshot>,
+    pub(crate) drained: bool,
 }
 
 impl Shared {
@@ -143,6 +149,10 @@ impl Shared {
             in_flight: 0,
             shutdown_requested: false,
             pending: None,
+            submitted: None,
+            unpublished: None,
+            awaiting_publication: false,
+            drained: false,
         }
     }
 
@@ -168,9 +178,20 @@ impl Shared {
         let Some(path) = self.config_path.clone() else {
             return Ok(());
         };
-        let text = std::fs::read_to_string(&path)
+        let text = crate::io::file::read_text(&path)
             .map_err(|e| ConfigError::Invalid(format!("read {}: {e}", path.display())))?;
         let fresh = Config::parse(&text)?;
+        let old = &self.config;
+        if fresh.store_path != old.store_path
+            || fresh.record_cap != old.record_cap
+            || fresh.listeners != old.listeners
+            || fresh.control_path != old.control_path
+            || fresh.upstream_pool != old.upstream_pool
+            || fresh.max_inflight != old.max_inflight
+            || fresh.require_ubifs != old.require_ubifs
+        {
+            return Err(ConfigError::Invalid("store_path, record_cap, listeners, control path, pool, max_inflight and filesystem policy require restart".into()));
+        }
         self.config = fresh.clone();
         self.upstreams = UpstreamTable::from_config(&fresh);
         log_info!(self.log, "config reloaded from {}", path.display());
@@ -197,72 +218,103 @@ impl Shared {
     /// # Errors
     /// Returns a storage error when the worker queue rejects the batch.
     pub fn flush_pending(&mut self) -> Result<(), crate::storage::StorageError> {
-        if let Some(pending) = self.pending.as_mut() {
-            if !pending.batch.is_empty() {
-                let batch = core::mem::take(&mut pending.batch);
-                return self.storage.submit_commit(batch);
-            }
+        if self.submitted.is_some() {
+            return Ok(());
+        }
+        if let Some(pending) = self.pending.as_ref().filter(|p| !p.batch.is_empty()) {
+            self.storage.submit_commit(pending.batch.clone())?;
+            self.submitted = self.pending.take();
         }
         Ok(())
     }
-
-    /// Applies a storage completion: rebuild the cache from the snapshot
-    /// (generation swap) and return the parked replies to answer now
-    /// (success on `Committed`, failure on `Failed`).
-    pub fn apply_completion(
+    pub(crate) fn reject_pending(&mut self) -> Vec<ParkedReply> {
+        self.pending.take().map(|p| p.parked).unwrap_or_default()
+    }
+    pub(crate) fn busy(&self) -> bool {
+        self.submitted.is_some()
+    }
+    pub(crate) fn needs_publish(&self) -> bool {
+        self.awaiting_publication
+    }
+    pub(crate) fn retry_publish(&mut self) -> (Vec<ParkedReply>, Code) {
+        if !std::mem::take(&mut self.awaiting_publication) {
+            return (vec![], Code::OK);
+        }
+        let Some(snapshot) = self.unpublished.take() else {
+            return (vec![], Code::OK);
+        };
+        let code = if let Err(error) = self.swap_cache(&snapshot) {
+            log_error!(
+                self.log,
+                "generation {} durable but not published: {error}",
+                snapshot.generation
+            );
+            self.unpublished = Some(snapshot);
+            Code::UNAVAILABLE
+        } else {
+            self.metrics.cache_rebuilds += 1;
+            Code::OK
+        };
+        (self.take_parked(), code)
+    }
+    pub(crate) fn apply_completion(
         &mut self,
         completion: crate::storage::StorageCompletion,
-    ) -> Vec<ParkedReply> {
+    ) -> (Vec<ParkedReply>, Code) {
         use crate::storage::StorageCompletion as Completion;
         match completion {
-            Completion::Committed {
-                generation,
-                snapshot,
-            } => {
-                if let Err(error) = self.swap_cache(snapshot) {
-                    log_error!(self.log, "commit {generation} rebuild failed: {error}");
+            Completion::Committed { snapshot, .. } => {
+                self.metrics.commits += 1;
+                self.unpublished = None;
+                if let Err(error) = self.swap_cache(&snapshot) {
+                    log_error!(
+                        self.log,
+                        "committed generation {} awaiting publication: {error}",
+                        snapshot.generation
+                    );
+                    self.unpublished = Some(snapshot);
+                    self.awaiting_publication = true;
                 } else {
-                    self.metrics.commits += 1;
                     self.metrics.cache_rebuilds += 1;
-                    log_info!(self.log, "committed generation {generation}");
+                    return (self.take_parked(), Code::OK);
                 }
-                self.take_parked()
             }
-            Completion::Started { snapshot } => {
-                if let Err(error) = self.swap_cache(snapshot) {
-                    log_error!(self.log, "startup rebuild failed: {error}");
-                }
-                Vec::new()
+            Completion::CommitFailed { reason } => {
+                log_error!(self.log, "commit failed: {reason}");
+                self.metrics.commit_rejected += 1;
+                return (self.take_parked(), Code::INTERNAL);
             }
-            Completion::Reloaded { snapshot } => {
-                if let Err(error) = self.swap_cache(snapshot) {
+            Completion::Failed { reason } => {
+                log_error!(self.log, "reload failed: {reason}");
+            }
+            Completion::Started { snapshot } | Completion::Reloaded { snapshot } => {
+                if let Err(error) = self.swap_cache(&snapshot) {
                     log_error!(self.log, "reload rebuild failed: {error}");
                 } else {
                     self.metrics.cache_rebuilds += 1;
-                    log_info!(self.log, "admin cache reloaded");
+                    if self
+                        .unpublished
+                        .as_ref()
+                        .is_some_and(|s| s.generation <= self.cache.generation())
+                    {
+                        self.unpublished = None;
+                        if std::mem::take(&mut self.awaiting_publication) {
+                            return (self.take_parked(), Code::OK);
+                        }
+                    }
                 }
-                Vec::new()
-            }
-            Completion::Failed { reason } => {
-                log_error!(self.log, "storage request failed: {reason}");
-                self.metrics.commit_rejected += 1;
-                self.take_parked()
             }
         }
+        (vec![], Code::OK)
     }
-
     fn take_parked(&mut self) -> Vec<ParkedReply> {
-        match self.pending.as_mut() {
-            Some(pending) => core::mem::take(&mut pending.parked),
-            None => Vec::new(),
-        }
+        self.submitted.take().map(|p| p.parked).unwrap_or_default()
     }
-
-    fn swap_cache(&mut self, snapshot: crate::storage::Snapshot) -> Result<(), String> {
+    fn swap_cache(&mut self, snapshot: &crate::storage::Snapshot) -> Result<(), String> {
         let locals =
             crate::core::local::load_all(&self.config).map_err(|error| error.to_string())?;
         let rebuilt =
-            AdminCache::from_snapshot(&snapshot, locals).map_err(|error| error.to_string())?;
+            AdminCache::from_snapshot(snapshot, locals).map_err(|error| error.to_string())?;
         self.cache = rebuilt;
         Ok(())
     }
@@ -280,8 +332,8 @@ impl Shared {
         value: &RrsetValue,
     ) -> Result<ParkedKind, Code> {
         {
-            let pending = self.pending.get_or_insert_with(PendingCommit::new);
-            crate::storage::repo::rrset::put(&mut pending.batch, name, rtype, class, value)
+            let mut edit = Batch::new();
+            crate::storage::repo::rrset::put(&mut edit, name, rtype, class, value)
                 .map_err(|_| Code::INTERNAL)?;
             // Ensure the containing zone exists in the catalog (default
             // flags: a miss is forwarded, plan D-22).
@@ -295,11 +347,49 @@ impl Shared {
                 canonical_apex_wire: apex,
                 ..ZoneMetadata::default()
             };
-            crate::storage::repo::zone::put(&mut pending.batch, &zone_default)
-                .map_err(|_| Code::INTERNAL)?;
-            if pending.batch.encoded_size() > 256 * 1024 {
+            let key = crate::storage::key::zone_key(zone).map_err(|_| Code::INVALID_ARGUMENT)?;
+            let exists =
+                self.pending
+                    .iter()
+                    .chain(self.submitted.iter())
+                    .find_map(|p| {
+                        p.batch.ops().iter().rev().find_map(|op| match op {
+                            crate::storage::engine::BatchOp::Put { key: k, .. } if *k == key => {
+                                Some(true)
+                            }
+                            crate::storage::engine::BatchOp::Delete { key: k } if *k == key => {
+                                Some(false)
+                            }
+                            _ => None,
+                        })
+                    })
+                    .unwrap_or_else(|| {
+                        if let Some(snapshot) = &self.unpublished {
+                            return snapshot.zones.iter().any(|z| {
+                                z.canonical_apex_wire == zone_default.canonical_apex_wire
+                            });
+                        }
+                        self.cache
+                            .zone_table()
+                            .iter()
+                            .any(|z| z.zone.eq_ignore_ascii_case(zone.trim_end_matches('.')))
+                    });
+            if !exists {
+                crate::storage::repo::zone::put(&mut edit, &zone_default)
+                    .map_err(|_| Code::INTERNAL)?;
+            }
+            let size = self
+                .pending
+                .as_ref()
+                .map_or(0, |p| p.batch.encoded_size())
+                .saturating_add(edit.encoded_size());
+            if size > 256 * 1024 {
                 return Err(Code::RESOURCE_EXHAUSTED);
             }
+            self.pending
+                .get_or_insert_with(PendingCommit::new)
+                .batch
+                .append(edit);
         }
         Ok(ParkedKind::RecordPut)
     }

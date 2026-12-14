@@ -14,7 +14,44 @@
 //! Malformed lines are errors with the line number; nothing unbounded is
 //! accepted: strings cap at 4 KiB, arrays at 128 elements.
 
-use crate::core::config::{ConfigError, Value};
+/// Configuration failures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfigError {
+    /// Syntax error at a line.
+    Syntax {
+        /// 1-based line number.
+        line: usize,
+        /// Problem description.
+        what: String,
+    },
+    /// Semantic validation failure.
+    Invalid(String),
+}
+
+impl core::fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            ConfigError::Syntax { line, what } => write!(f, "line {line}: {what}"),
+            ConfigError::Invalid(why) => write!(f, "invalid config: {why}"),
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// A raw parsed value from the TOML subset.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Value {
+    /// Quoted string.
+    Str(String),
+    /// Integer.
+    Int(i64),
+    /// Boolean.
+    Bool(bool),
+    /// Array of strings.
+    StrList(Vec<String>),
+}
+
 use std::collections::BTreeMap;
 
 /// A parsed section table (ordered by key for determinism).
@@ -35,6 +72,8 @@ pub enum Row {
 /// Returns a config syntax error for the first malformed line.
 pub fn parse(text: &str) -> Result<Vec<Row>, ConfigError> {
     let mut rows = Vec::new();
+    let mut tables = std::collections::BTreeSet::new();
+    let mut keys = std::collections::BTreeSet::new();
     for (index, raw_line) in text.lines().enumerate() {
         let line_no = index + 1;
         let line = strip_comment(raw_line).trim().to_owned();
@@ -55,6 +94,13 @@ pub fn parse(text: &str) -> Result<Vec<Row>, ConfigError> {
                     what: "empty section name".into(),
                 });
             }
+            if !tables.insert(name.clone()) {
+                return Err(ConfigError::Syntax {
+                    line: line_no,
+                    what: format!("duplicate section {name}"),
+                });
+            }
+            keys.clear();
             rows.push(Row::Section(name));
             continue;
         }
@@ -67,6 +113,12 @@ pub fn parse(text: &str) -> Result<Vec<Row>, ConfigError> {
             return Err(ConfigError::Syntax {
                 line: line_no,
                 what: "empty key".into(),
+            });
+        }
+        if !keys.insert(key.clone()) {
+            return Err(ConfigError::Syntax {
+                line: line_no,
+                what: format!("duplicate key {key}"),
             });
         }
         let value = parse_value(rest.trim(), line_no)?;
@@ -83,7 +135,10 @@ pub fn into_sections(rows: &[Row]) -> Vec<(String, Table)> {
     let mut current = String::from("default");
     for row in rows {
         match row {
-            Row::Section(name) => current = name.clone(),
+            Row::Section(name) => {
+                current = name.clone();
+                sections.push((name.clone(), Table::new()));
+            }
             Row::KeyValue(key, value) => match sections.last_mut() {
                 Some((head, table)) if *head == current => {
                     table.insert(key.clone(), value.clone());
@@ -117,6 +172,15 @@ fn parse_value(text: &str, line_no: usize) -> Result<Value, ConfigError> {
             line: line_no,
             what: "unterminated string".into(),
         })?;
+        if !stripped
+            .get(end.saturating_add(1)..)
+            .is_some_and(str::is_empty)
+        {
+            return Err(ConfigError::Syntax {
+                line: line_no,
+                what: "trailing string data".into(),
+            });
+        }
         let inner = &stripped[..end];
         if inner.len() > 4096 {
             return Err(ConfigError::Syntax {
@@ -132,31 +196,25 @@ fn parse_value(text: &str, line_no: usize) -> Result<Value, ConfigError> {
             what: "unterminated array".into(),
         })?;
         let mut out = Vec::new();
-        for part in end.split(',') {
-            let part = part.trim();
-            if part.is_empty() {
-                continue;
-            }
-            if out.len() >= 128 {
-                return Err(ConfigError::Syntax {
-                    line: line_no,
-                    what: "array over the 128-element cap".into(),
-                });
-            }
-            let part = part
+        let mut rest = end.trim();
+        let bad = || ConfigError::Syntax {
+            line: line_no,
+            what: "expected comma-separated quoted strings within limits".into(),
+        };
+        while !rest.is_empty() {
+            let (item, tail) = rest
                 .strip_prefix('"')
-                .and_then(|p| p.strip_suffix('"'))
-                .ok_or_else(|| ConfigError::Syntax {
-                    line: line_no,
-                    what: "array elements must be quoted strings".into(),
-                })?;
-            if part.len() > 4096 {
-                return Err(ConfigError::Syntax {
-                    line: line_no,
-                    what: "array element over the cap".into(),
-                });
+                .and_then(|v| v.split_once('"'))
+                .ok_or_else(bad)?;
+            if item.len() > 4096 || out.len() >= 128 {
+                return Err(bad());
             }
-            out.push(part.to_owned());
+            out.push(item.to_owned());
+            rest = tail.trim_start();
+            if rest.is_empty() {
+                break;
+            }
+            rest = rest.strip_prefix(',').ok_or_else(bad)?.trim_start();
         }
         return Ok(Value::StrList(out));
     }

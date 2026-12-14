@@ -276,7 +276,9 @@ pub fn io_uring_setup(entries: u32, cq_entries: Option<u32>) -> Result<(i32, IoU
     };
     match i32::try_from(ret) {
         Ok(fd) if fd >= 0 => Ok((fd, params)),
-        _ => Err(-ret as i32),
+        _ => Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO)),
     }
 }
 
@@ -300,7 +302,9 @@ pub fn io_uring_enter(fd: i32, to_submit: u32, min_complete: u32, flags: u32) ->
     };
     match i32::try_from(ret) {
         Ok(n) if n >= 0 => Ok(n),
-        _ => Err(-ret as i32),
+        _ => Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO)),
     }
 }
 
@@ -322,7 +326,9 @@ pub fn io_uring_register(fd: i32, op: u32, arg: *mut c_void, len: u32) -> Result
     };
     match i32::try_from(ret) {
         Ok(n) if n >= 0 => Ok(n),
-        _ => Err(-ret as i32),
+        _ => Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO)),
     }
 }
 
@@ -537,7 +543,7 @@ pub fn unlinkat(dirfd: i32, path: &std::path::Path, flags: i32) -> Result<(), i3
 pub fn eventfd(init: u32) -> Result<i32, i32> {
     let ret = unsafe {
         // SAFETY: `libc::eventfd` with the documented argument types.
-        libc::eventfd(init as libc::c_uint, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC)
+        libc::eventfd(init as libc::c_uint, libc::EFD_CLOEXEC)
     };
     if ret >= 0 {
         Ok(ret)
@@ -573,19 +579,20 @@ pub fn signalfd(signals: &[i32]) -> Result<i32, i32> {
         return Err(ret);
     }
     let ret = unsafe {
-        // SAFETY: `libc::syscall` for `signalfd4` with SIGFD_CLOEXEC|
-        // SFD_NONBLOCK; the sigset is a caller-owned valid object.
+        // SAFETY: `libc::syscall` for `signalfd4` with SFD_CLOEXEC; the sigset is a caller-owned valid object.
         libc::syscall(
             libc::SYS_signalfd4 as libc::c_long,
             -1 as libc::c_int,
             &mask as *const libc::sigset_t,
             8usize,
-            (libc::SFD_CLOEXEC | libc::SFD_NONBLOCK) as libc::c_uint,
+            libc::SFD_CLOEXEC as libc::c_uint,
         )
     };
     match i32::try_from(ret) {
         Ok(fd) if fd >= 0 => Ok(fd),
-        _ => Err(-ret as i32),
+        _ => Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO)),
     }
 }
 
@@ -617,7 +624,9 @@ pub fn getrandom(buf: &mut [u8]) -> Result<(), i32> {
     if ret >= 0 {
         Ok(())
     } else {
-        Err(-ret as i32)
+        Err(std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO))
     }
 }
 
@@ -727,3 +736,284 @@ pub fn connect_unix(fd: i32, addr: *const libc::sockaddr_un, len: u32) -> Result
     reason = "ABI marker imports are referenced by the struct definitions above"
 )]
 use {c_char as _c_char_marker, c_int as _c_int_marker, c_uint as _c_uint_marker};
+
+use std::net::SocketAddr;
+/// sockaddr storage with encoding helpers.
+#[derive(Debug)]
+pub struct SockStorage(libc::sockaddr_storage);
+
+impl SockStorage {
+    /// A zeroed storage.
+    #[must_use]
+    pub fn new() -> Self {
+        SockStorage(empty_storage())
+    }
+
+    /// The sockaddr pointer for syscalls.
+    #[must_use]
+    pub fn as_sockaddr(&self) -> *const libc::sockaddr {
+        core::ptr::from_ref(&self.0).cast::<libc::sockaddr>()
+    }
+
+    /// Mutable sockaddr pointer for recvmsg destinations.
+    #[must_use]
+    pub fn as_mut_sockaddr(&mut self) -> *mut libc::sockaddr {
+        core::ptr::from_mut(&mut self.0).cast::<libc::sockaddr>()
+    }
+}
+
+impl Default for SockStorage {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Encodes `addr` into the storage; returns the sockaddr length.
+#[must_use]
+pub fn encode_addr(addr: SocketAddr, out: &mut SockStorage) -> u32 {
+    match addr {
+        SocketAddr::V4(v4) => {
+            let sin = unsafe {
+                // SAFETY: sockaddr_storage is guaranteed at least as large
+                // and aligned as sockaddr_in.
+                &mut *(core::ptr::from_mut(&mut out.0).cast::<libc::sockaddr_in>())
+            };
+            sin.sin_family = libc::AF_INET as u16;
+            sin.sin_port = v4.port().to_be();
+            sin.sin_addr.s_addr = u32::from(*v4.ip()).to_be();
+            core::mem::size_of::<libc::sockaddr_in>() as u32
+        }
+        SocketAddr::V6(v6) => {
+            let sin6 = unsafe {
+                // SAFETY: sockaddr_storage is guaranteed at least as large
+                // and aligned as sockaddr_in6.
+                &mut *(core::ptr::from_mut(&mut out.0).cast::<libc::sockaddr_in6>())
+            };
+            sin6.sin6_family = libc::AF_INET6 as u16;
+            sin6.sin6_port = v6.port().to_be();
+            sin6.sin6_flowinfo = v6.flowinfo();
+            sin6.sin6_addr.s6_addr = v6.ip().octets();
+            sin6.sin6_scope_id = v6.scope_id();
+            core::mem::size_of::<libc::sockaddr_in6>() as u32
+        }
+    }
+}
+
+/// Decodes a filled sockaddr into a `SocketAddr`; unknown families return
+/// `None`.
+#[must_use]
+pub fn decode_addr(storage: &SockStorage, len: u32) -> Option<SocketAddr> {
+    let family = storage.0.ss_family;
+    if family == libc::AF_INET as u16 && len >= core::mem::size_of::<libc::sockaddr_in>() as u32 {
+        let sin = unsafe {
+            // SAFETY: the storage holds a valid sockaddr_in of the given
+            // family; cast for a read-only view.
+            &*(storage.as_sockaddr().cast::<libc::sockaddr_in>())
+        };
+        let ip = u32::from_be(sin.sin_addr.s_addr);
+        return Some(SocketAddr::new(
+            std::net::Ipv4Addr::from(ip).into(),
+            u16::from_be(sin.sin_port),
+        ));
+    }
+    if family == libc::AF_INET6 as u16 && len >= core::mem::size_of::<libc::sockaddr_in6>() as u32 {
+        let sin6 = unsafe {
+            // SAFETY: the storage holds a valid sockaddr_in6 of the given
+            // family; cast for a read-only view.
+            &*(storage.as_sockaddr().cast::<libc::sockaddr_in6>())
+        };
+        let ip = std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+        return Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+            ip,
+            u16::from_be(sin6.sin6_port),
+            sin6.sin6_flowinfo,
+            sin6.sin6_scope_id,
+        )));
+    }
+    None
+}
+
+/// The address length to report after a recvmsg filled a storage.
+#[must_use]
+pub fn storage_len_after_recv(storage: &SockStorage) -> u32 {
+    let family = storage.0.ss_family;
+    if family == libc::AF_INET as u16 {
+        core::mem::size_of::<libc::sockaddr_in>() as u32
+    } else if family == libc::AF_INET6 as u16 {
+        core::mem::size_of::<libc::sockaddr_in6>() as u32
+    } else {
+        0
+    }
+}
+
+pub(crate) fn empty_storage() -> libc::sockaddr_storage {
+    // SAFETY: integer fields and padding permit zero initialization.
+    unsafe { core::mem::zeroed() }
+}
+pub(crate) fn empty_header() -> libc::msghdr {
+    // SAFETY: empty headers contain null pointers and zero lengths.
+    unsafe { core::mem::zeroed() }
+}
+pub(crate) fn bound_ipv4(fd: i32, addr: &mut libc::sockaddr_in) -> bool {
+    let mut len = std::mem::size_of_val(addr) as libc::socklen_t;
+    // SAFETY: len describes the full writable address provided.
+    let rc = unsafe { libc::getsockname(fd, std::ptr::from_mut(addr).cast(), &mut len) };
+    rc == 0 && addr.sin_family == libc::AF_INET as u16
+}
+pub(crate) fn unix_addr(path: &std::path::Path) -> Result<libc::sockaddr_un, crate::io::IoError> {
+    let mut addr = libc::sockaddr_un {
+        sun_family: libc::AF_UNIX as u16,
+        sun_path: [0; 108],
+    };
+    let bytes = path.as_os_str().as_encoded_bytes();
+    if bytes.len() >= addr.sun_path.len() || bytes.contains(&0) {
+        return Err(crate::io::IoError::Syscall("unix path", libc::ENAMETOOLONG));
+    }
+    for (ch, b) in addr.sun_path.iter_mut().zip(bytes) {
+        *ch = libc::c_char::from_ne_bytes([*b]);
+    }
+    Ok(addr)
+}
+#[cfg(feature = "server")]
+pub(crate) fn own_uid() -> u32 {
+    // SAFETY: getuid has no arguments or preconditions.
+    unsafe { libc::getuid() }
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn filesystem(path: &std::path::Path) -> Result<(u64, u64), String> {
+    let cpath = std::ffi::CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| "invalid filesystem path".to_owned())?;
+    let mut stat: libc::statvfs =
+ // SAFETY: the output structure contains only integer fields.
+ unsafe { core::mem::zeroed() };
+    let ret = unsafe {
+        // SAFETY: `statvfs` writes into the caller-owned struct for the
+        // given NUL-terminated path.
+        libc::statvfs(cpath.as_ptr(), &mut stat)
+    };
+    if ret != 0 {
+        return Err(format!(
+            "statvfs errno {}",
+            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+        ));
+    }
+    let free = u64::from(stat.f_bavail) * u64::from(stat.f_frsize);
+    // statvfs does not expose f_type; use statfs for the magic.
+    let mut sfs: libc::statfs =
+ // SAFETY: the output structure contains only integer fields.
+ unsafe { core::mem::zeroed() };
+    let ret2 = unsafe {
+        // SAFETY: `statfs` writes into the caller-owned struct.
+        libc::statfs(cpath.as_ptr(), &mut sfs)
+    };
+    if ret2 != 0 {
+        return Err("statfs failed".into());
+    }
+    let f_type = sfs.f_type as u64;
+    Ok((free, f_type))
+}
+
+/// Bind before listening so no connections can enter during permission setup.
+pub(crate) fn control_listener(
+    path: &std::path::Path,
+    backlog: i32,
+) -> Result<i32, crate::io::IoError> {
+    use crate::io::IoError;
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    let addr = unix_addr(path)?;
+    let group = std::fs::read_to_string("/etc/group").map_err(|e| IoError::Ring(e.to_string()))?;
+    let gid = group
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("dnxadmin:")?
+                .split(':')
+                .nth(1)?
+                .parse::<u32>()
+                .ok()
+        })
+        .ok_or_else(|| IoError::Ring("dnxadmin group missing".into()))?;
+    let fd = socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
+        .map_err(|e| IoError::Syscall("socket(ctl)", e))?;
+    // SAFETY: umask accepts any mode; restore immediately after startup bind.
+    let old = unsafe { libc::umask(0o177) };
+    let bound = bind(
+        fd,
+        std::ptr::from_ref(&addr).cast(),
+        std::mem::size_of_val(&addr) as u32,
+    );
+    // SAFETY: old is the previous mask.
+    unsafe { libc::umask(old) };
+    bound.map_err(|e| {
+        let _ = close(fd);
+        IoError::Syscall("bind(ctl)", e)
+    })?;
+    let setup = chown(path, None, Some(gid))
+        .and_then(|()| std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660)))
+        .and_then(|()| std::fs::symlink_metadata(path))
+        .map_err(|e| IoError::Ring(e.to_string()))
+        .and_then(|meta| {
+            if meta.mode() & 0o7777 != 0o660 || meta.gid() != gid {
+                return Err(IoError::Ring("invalid control socket permissions".into()));
+            }
+            listen(fd, backlog).map_err(|e| IoError::Syscall("listen(ctl)", e))
+        });
+    setup.inspect_err(|_| {
+        let _ = close(fd);
+        let _ = std::fs::remove_file(path);
+    })?;
+    Ok(fd)
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn is_local(ip: std::net::IpAddr) -> bool {
+    if ip.is_loopback() || ip.is_unspecified() {
+        return true;
+    }
+    let mut head = std::ptr::null_mut();
+    // SAFETY: head receives the libc-owned linked list on success.
+    if unsafe { libc::getifaddrs(&mut head) } != 0 {
+        return false;
+    }
+    let mut ptr = head;
+    let mut found = false;
+    while !ptr.is_null() {
+        // SAFETY: each node belongs to the live list until freeifaddrs.
+        let item = unsafe { &*ptr };
+        ptr = item.ifa_next;
+        // SAFETY: non-null addresses belong to this node and have a family field.
+        let Some(addr) = (unsafe { item.ifa_addr.as_ref() }) else {
+            continue;
+        };
+        match (i32::from(addr.sa_family), ip) {
+            (libc::AF_INET, std::net::IpAddr::V4(v)) => {
+                // SAFETY: AF_INET selects sockaddr_in.
+                let sin = unsafe { &*item.ifa_addr.cast::<libc::sockaddr_in>() };
+                found = v.octets() == sin.sin_addr.s_addr.to_ne_bytes();
+            }
+            (libc::AF_INET6, std::net::IpAddr::V6(v)) => {
+                // SAFETY: AF_INET6 selects sockaddr_in6.
+                let sin = unsafe { &*item.ifa_addr.cast::<libc::sockaddr_in6>() };
+                found = v.octets() == sin.sin6_addr.s6_addr;
+            }
+            _ => {}
+        }
+        if found {
+            break;
+        }
+    }
+    // SAFETY: release the original list once, after its last use.
+    unsafe { libc::freeifaddrs(head) };
+    found
+}
+
+#[test]
+fn socket_addresses_round_trip_with_scope() {
+    for text in ["127.0.0.1:53", "[::1]:53", "[fe80::1%7]:53"] {
+        let addr = text.parse().expect("socket address");
+        let mut storage = SockStorage::new();
+        let len = encode_addr(addr, &mut storage);
+        assert_eq!(decode_addr(&storage, len), Some(addr));
+        assert_eq!(decode_addr(&storage, len - 1), None);
+    }
+}

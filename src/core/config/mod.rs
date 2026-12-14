@@ -6,35 +6,11 @@
 
 use std::net::{IpAddr, SocketAddr};
 
-pub mod toml;
+pub use crate::settings as toml;
+pub use toml::{ConfigError, Value};
 
 use std::path::PathBuf;
 pub use toml::Row;
-
-/// Configuration failures.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfigError {
-    /// Syntax error at a line.
-    Syntax {
-        /// 1-based line number.
-        line: usize,
-        /// Problem description.
-        what: String,
-    },
-    /// Semantic validation failure.
-    Invalid(String),
-}
-
-impl core::fmt::Display for ConfigError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            ConfigError::Syntax { line, what } => write!(f, "line {line}: {what}"),
-            ConfigError::Invalid(why) => write!(f, "invalid config: {why}"),
-        }
-    }
-}
-
-impl std::error::Error for ConfigError {}
 
 /// Transport protocol of a listener.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,6 +130,8 @@ pub struct Config {
     pub record_cap: usize,
     /// Maximum in-flight queries.
     pub max_inflight: usize,
+    /// Maximum advertised UDP response size.
+    pub edns_udp_max: u16,
     /// Per-query deadline in seconds.
     pub query_deadline_secs: u64,
     /// Refuse unqualified names (dnsmasq `domain-needed`).
@@ -188,6 +166,7 @@ impl Default for Config {
             store_path: PathBuf::from("/var/lib/dnxpro"),
             record_cap: 10_000,
             max_inflight: 64,
+            edns_udp_max: 1232,
             query_deadline_secs: 5,
             domain_needed: false,
             bogus_priv: true,
@@ -305,9 +284,19 @@ impl Config {
                 "at least one listener required".into(),
             ));
         }
-        for server in &self.upstream_servers {
+        for server in self
+            .upstream_servers
+            .iter()
+            .chain(self.domain_rules.iter().flat_map(|rule| &rule.servers))
+        {
             for listener in &self.listeners {
-                if listener.addr.ip() == server.ip() && listener.addr.port() == server.port() {
+                if listener.proto == Proto::Udp
+                    && listener.addr.port() == server.port()
+                    && (listener.addr.ip() == server.ip()
+                        || (listener.addr.ip().is_unspecified()
+                            && listener.addr.is_ipv4() == server.is_ipv4()
+                            && crate::io::sys::is_local(server.ip())))
+                {
                     return Err(ConfigError::Invalid(format!(
                         "upstream {server} equals a local listener (self-forward loop)"
                     )));
@@ -328,128 +317,126 @@ impl Config {
     }
 }
 
-/// A raw parsed value from the TOML subset.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Value {
-    /// Quoted string.
-    Str(String),
-    /// Integer.
-    Int(i64),
-    /// Boolean.
-    Bool(bool),
-    /// Array of strings.
-    StrList(Vec<String>),
-}
-
 fn apply(
     config: &mut Config,
     raw: &[(String, crate::core::config::toml::Table)],
 ) -> Result<(), ConfigError> {
-    use crate::core::config::toml::Sections;
-    let section = |name: &str| Sections::get(raw, name);
-    if let Some(server) = section("server") {
-        if let Some(Value::StrList(listeners)) = server.get("listeners") {
-            let mut out = Vec::new();
-            for entry in listeners {
-                out.push(parse_listener(entry)?);
-            }
-            config.listeners = out;
+    for (section, table) in raw {
+        if !matches!(
+            section.as_str(),
+            "server"
+                | "upstream"
+                | "forward"
+                | "admin"
+                | "admin_index"
+                | "acl"
+                | "control"
+                | "logging"
+        ) {
+            return Err(ConfigError::Invalid(format!("unknown section {section}")));
         }
-        if let Some(Value::Int(max_inflight)) = server.get("max_inflight") {
-            config.max_inflight = *max_inflight as usize;
-        }
-        if let Some(Value::Int(deadline)) = server.get("query_deadline_secs") {
-            config.query_deadline_secs = (*deadline).max(1) as u64;
-        }
-        if let Some(Value::Bool(domain_needed)) = server.get("domain_needed") {
-            config.domain_needed = *domain_needed;
-        }
-        if let Some(Value::Bool(bogus_priv)) = server.get("bogus_priv") {
-            config.bogus_priv = *bogus_priv;
-        }
-    }
-    if let Some(acl) = section("acl") {
-        if let Some(Value::StrList(allow)) = acl.get("allow") {
-            let mut out = Vec::new();
-            for entry in allow {
-                out.push(parse_cidr(entry)?);
-            }
-            config.acl_allow = out;
-        }
-    }
-    if let Some(upstream) = section("upstream") {
-        if let Some(Value::Str(mode)) = upstream.get("mode") {
-            config.upstream_mode = match mode.as_str() {
-                "failover" => UpstreamMode::Failover,
-                "all_servers" => UpstreamMode::AllServers,
-                "strict_order" => UpstreamMode::StrictOrder,
-                other => {
-                    return Err(ConfigError::Invalid(format!(
-                        "upstream.mode: unknown {other:?}"
-                    )))
-                }
+        for (key, value) in table {
+            let field = format!("{section}.{key}");
+            let invalid = |what: &str| ConfigError::Invalid(format!("{field}: expected {what}"));
+            let list = || match value {
+                Value::StrList(v) => Ok(v),
+                _ => Err(invalid("array of strings")),
             };
-        }
-        if let Some(Value::StrList(servers)) = upstream.get("servers") {
-            let mut out = Vec::new();
-            for entry in servers {
-                out.push(parse_upstream(entry)?);
-            }
-            config.upstream_servers = out;
-        }
-        if let Some(Value::StrList(domains)) = upstream.get("per_domain") {
-            let mut out = Vec::new();
-            for entry in domains {
-                out.push(parse_domain_rule(entry)?);
-            }
-            config.domain_rules = out;
-        }
-        if let Some(Value::Str(resolv)) = upstream.get("resolv_file") {
-            config.resolv_file = Some(PathBuf::from(resolv.as_str()));
-        }
-        if let Some(Value::Int(pool)) = upstream.get("pool") {
-            config.upstream_pool = (*pool).clamp(2, 32) as usize;
-        }
-    }
-    if let Some(admin) = section("admin") {
-        if let Some(Value::Str(store)) = admin.get("store_path") {
-            config.store_path = PathBuf::from(store.as_str());
-        }
-        if let Some(Value::Int(cap)) = admin.get("record_cap") {
-            config.record_cap = *cap as usize;
-        }
-        if let Some(Value::Bool(require_ubifs)) = admin.get("require_ubifs") {
-            config.require_ubifs = *require_ubifs;
-        }
-        if let Some(Value::StrList(hosts)) = admin.get("hosts_files") {
-            config.hosts_files = hosts.iter().map(PathBuf::from).collect();
-        }
-        if let Some(Value::StrList(address)) = admin.get("address") {
-            let mut out = Vec::new();
-            for entry in address {
-                out.push(parse_address_override(entry)?);
-            }
-            config.address_overrides = out;
-        }
-    }
-    if let Some(control) = section("control") {
-        if let Some(Value::Str(path)) = control.get("path") {
-            config.control_path = PathBuf::from(path);
-        }
-    }
-    if let Some(logging) = section("logging") {
-        if let Some(Value::Str(level)) = logging.get("level") {
-            config.log_level = match level.as_str() {
-                "error" => LogLevel::Error,
-                "warn" => LogLevel::Warn,
-                "info" => LogLevel::Info,
-                "debug" => LogLevel::Debug,
-                other => {
-                    return Err(ConfigError::Invalid(format!(
-                        "logging.level: unknown {other:?}"
-                    )))
-                }
+            let text = || match value {
+                Value::Str(v) => Ok(v.as_str()),
+                _ => Err(invalid("string")),
             };
+            let boolean = || match value {
+                Value::Bool(b) => Ok(*b),
+                _ => Err(invalid("boolean")),
+            };
+            let limit = |low: i64, high: i64| match value {
+                Value::Int(n) if (low..=high).contains(n) => {
+                    usize::try_from(*n).map_err(|_| invalid("representable integer"))
+                }
+                _ => Err(invalid(&format!("integer in {low}..={high}"))),
+            };
+            match field.as_str() {
+                "server.listeners" | "server.listen" => {
+                    config.listeners.clear();
+                    for entry in list()? {
+                        let listener = parse_listener(entry)?;
+                        let addr = listener.addr;
+                        config.listeners.push(listener);
+                        if key == "listen" && !entry.contains("://") {
+                            config.listeners.push(Listener {
+                                addr,
+                                proto: Proto::Tcp,
+                            });
+                        }
+                    }
+                }
+                "server.max_inflight" => config.max_inflight = limit(1, 256)?,
+                "server.edns_udp_max" => {
+                    config.edns_udp_max =
+                        u16::try_from(limit(512, 4096)?).map_err(|_| invalid("UDP size"))?
+                }
+                "server.query_deadline_secs" => {
+                    config.query_deadline_secs = limit(1, i64::MAX)? as u64
+                }
+                "server.domain_needed" => config.domain_needed = boolean()?,
+                "server.bogus_priv" => config.bogus_priv = boolean()?,
+                "acl.allow" => {
+                    config.acl_allow = list()?
+                        .iter()
+                        .map(|v| parse_cidr(v))
+                        .collect::<Result<_, _>>()?
+                }
+                "upstream.mode" | "forward.mode" => {
+                    config.upstream_mode = match text()? {
+                        "failover" => UpstreamMode::Failover,
+                        "all_servers" | "all-servers" => UpstreamMode::AllServers,
+                        "strict_order" | "strict-order" => UpstreamMode::StrictOrder,
+                        _ => return Err(invalid("forwarding mode")),
+                    }
+                }
+                "upstream.servers" | "forward.upstreams" => {
+                    config.upstream_servers = list()?
+                        .iter()
+                        .map(|s| parse_upstream(s))
+                        .collect::<Result<_, _>>()?
+                }
+                "upstream.per_domain" | "forward.per_domain" => {
+                    config.domain_rules = list()?
+                        .iter()
+                        .map(|s| parse_domain_rule(s))
+                        .collect::<Result<_, _>>()?
+                }
+                "upstream.resolv_file" | "forward.resolv_file" => {
+                    config.resolv_file = Some(text()?.into())
+                }
+                "upstream.pool" | "forward.pool" => config.upstream_pool = limit(2, 32)?,
+                "admin.store_path" => config.store_path = text()?.into(),
+                "admin.record_cap" | "admin_index.max_records" => {
+                    config.record_cap = limit(1, 100_000)?
+                }
+                "admin.require_ubifs" => config.require_ubifs = boolean()?,
+                "admin.hosts_files" => {
+                    config.hosts_files = list()?.iter().map(PathBuf::from).collect()
+                }
+                "admin.address" => {
+                    config.address_overrides = list()?
+                        .iter()
+                        .map(|s| parse_address_override(s))
+                        .collect::<Result<_, _>>()?
+                }
+                "server.control_socket" | "control.path" => config.control_path = text()?.into(),
+                "logging.level" => {
+                    config.log_level = match text()? {
+                        "error" => LogLevel::Error,
+                        "warn" => LogLevel::Warn,
+                        "info" => LogLevel::Info,
+                        "debug" => LogLevel::Debug,
+                        _ => return Err(invalid("log level")),
+                    }
+                }
+                _ => return Err(ConfigError::Invalid(format!("unknown setting {field}"))),
+            }
         }
     }
     Ok(())
@@ -496,12 +483,24 @@ fn parse_cidr(text: &str) -> Result<Cidr, ConfigError> {
 
 fn parse_upstream(text: &str) -> Result<SocketAddr, ConfigError> {
     // dnsmasq-style `ip#port` plus standard `ip:port` forms.
-    let normalized = text.replace('#', ":");
-    normalized
+    if let Ok(ip) = text.parse::<IpAddr>() {
+        return Ok(SocketAddr::new(ip, 53));
+    }
+    if let Some((addr, port)) = text.split_once('#') {
+        if let (Ok(ip), Ok(port)) = (addr.parse::<IpAddr>(), port.parse::<u16>()) {
+            return Ok(SocketAddr::new(ip, port));
+        }
+    }
+    text.replace('#', ":")
         .parse()
         .map_err(|_| ConfigError::Invalid(format!("upstream {text:?} invalid")))
 }
 
+fn normalize_suffix(name: &str) -> Result<String, ConfigError> {
+    crate::storage::key::name_to_wire(name)
+        .map_err(|_| ConfigError::Invalid(format!("invalid suffix {name}")))?;
+    Ok(name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase())
+}
 fn parse_domain_rule(text: &str) -> Result<DomainRule, ConfigError> {
     // Forms: "/domain/ip[,ip...]" (forward) and "/domain/" or "/domain/"
     // without servers (local-only, dnsmasq `local=`).
@@ -513,6 +512,7 @@ fn parse_domain_rule(text: &str) -> Result<DomainRule, ConfigError> {
         .split_once('/')
         .map(|(suffix, rest)| (suffix.to_owned(), rest.to_owned()))
         .unwrap_or((body, String::new()));
+    let suffix = normalize_suffix(suffix.as_ref())?;
     if suffix.is_empty() {
         return Err(ConfigError::Invalid(format!(
             "domain rule {text:?} has an empty domain"
@@ -537,6 +537,7 @@ fn parse_address_override(text: &str) -> Result<AddressOverride, ConfigError> {
     let (suffix, address) = body
         .rsplit_once('/')
         .ok_or_else(|| ConfigError::Invalid(format!("address entry {text:?} needs /name/ip")))?;
+    let suffix = normalize_suffix(suffix.as_ref())?;
     if suffix.is_empty() {
         return Err(ConfigError::Invalid(format!(
             "address entry {text:?} has an empty name"
@@ -545,10 +546,7 @@ fn parse_address_override(text: &str) -> Result<AddressOverride, ConfigError> {
     let address: IpAddr = address
         .parse()
         .map_err(|_| ConfigError::Invalid(format!("address {text:?} invalid")))?;
-    Ok(AddressOverride {
-        suffix: suffix.to_ascii_lowercase(),
-        address,
-    })
+    Ok(AddressOverride { suffix, address })
 }
 
 #[cfg(test)]
@@ -616,5 +614,45 @@ servers = ["127.0.0.1:1053"]
             err.to_string().contains("self-forward"),
             "diagnostic mentions the loop, got {err}"
         );
+    }
+}
+
+#[test]
+fn documented_config() {
+    let cfg = Config::parse(
+        r#"[server]
+listen = ["0.0.0.0:53", "[::]:53"]
+max_inflight = 32
+[forward]
+mode = "strict-order"
+upstreams = ["1.1.1.1", "9.9.9.9#53"]
+per_domain = ["/corp.example./10.0.0.1,10.0.0.2"]
+[admin_index]
+max_records = 9999"#,
+    )
+    .expect("plan settings");
+    assert_eq!(cfg.listeners.len(), 4);
+    assert_eq!(cfg.upstream_servers[1].port(), 53);
+    assert_eq!(cfg.record_cap, 9999);
+    assert_eq!(cfg.upstream_mode, UpstreamMode::StrictOrder);
+    assert_eq!(cfg.domain_rules[0].servers.len(), 2);
+    assert_eq!(cfg.domain_rules[0].suffix, "corp.example");
+}
+
+#[test]
+fn rejects_invalid_settings_before_startup() {
+    for text in [
+        "[server]\nmax_inflight=\"32\"",
+        "[server]\nmax_inflight=4294967328",
+        "[acl]\nallow=true",
+        "[typo]",
+        "[server]\nlistenr=[]",
+        "[server]\n[server]",
+        "[server]\nmax_inflight=1\nmax_inflight=2",
+        "[forward]\nupstreams=[,\"1.1.1.1\"]",
+        "[forward]\nmode=\"failover\"x",
+        "[forward]\nper_domain=[\"/lan/127.0.0.1\"]",
+    ] {
+        assert!(Config::parse(text).is_err(), "accepted {text:?}");
     }
 }

@@ -12,6 +12,7 @@ use crate::io::op::Sqe;
 use crate::io::reactor::{HandlerId, Reactor, SlotId};
 use crate::io::IoError;
 use std::net::SocketAddr;
+use std::rc::Rc;
 
 /// Default outstanding RECVMSG posts per UDP listener (plan section 7.4).
 pub const DEFAULT_RECV_SLOTS: usize = 8;
@@ -22,6 +23,11 @@ pub const CTRL_LEN: usize = 128;
 #[derive(Debug)]
 struct RecvPost {
     armed: bool,
+    reactor_slot: SlotId,
+    data: Rc<RecvData>,
+}
+#[derive(Debug)]
+struct RecvData {
     pkt: Box<[u8; crate::io::buf::BUF_SIZE]>,
     from: Box<SockStorage>,
     from_len: u32,
@@ -30,12 +36,11 @@ struct RecvPost {
     ctrl: Box<[u8; CTRL_LEN]>,
     iov: Box<libc::iovec>,
     hdr: Box<libc::msghdr>,
-    reactor_slot: SlotId,
 }
 
 /// A bound UDP socket with posted receives.
-#[derive(Debug)]
 pub struct UdpSocket {
+    v6: bool,
     fd: i32,
     posts: Vec<RecvPost>,
 }
@@ -50,6 +55,10 @@ pub struct Received {
 }
 
 impl UdpSocket {
+    /// Whether this socket uses IPv6.
+    pub fn is_ipv6(&self) -> bool {
+        self.v6
+    }
     /// Binds and prepares `posts` receive slots.
     ///
     /// # Errors
@@ -61,19 +70,25 @@ impl UdpSocket {
         for _ in 0..posts {
             out.push(RecvPost {
                 armed: false,
-                pkt: Box::new([0u8; crate::io::buf::BUF_SIZE]),
-                from: Box::new(SockStorage::new()),
-                from_len: core::mem::size_of::<libc::sockaddr_storage>() as u32,
-                ctrl: Box::new([0u8; CTRL_LEN]),
-                iov: Box::new(libc::iovec {
-                    iov_base: core::ptr::null_mut(),
-                    iov_len: 0,
-                }),
-                hdr: Box::new(unsafe { core::mem::zeroed() }),
                 reactor_slot: 0,
+                data: Rc::new(RecvData {
+                    pkt: Box::new([0u8; crate::io::buf::BUF_SIZE]),
+                    from: Box::new(SockStorage::new()),
+                    from_len: core::mem::size_of::<libc::sockaddr_storage>() as u32,
+                    ctrl: Box::new([0u8; CTRL_LEN]),
+                    iov: Box::new(libc::iovec {
+                        iov_base: core::ptr::null_mut(),
+                        iov_len: 0,
+                    }),
+                    hdr: Box::new(crate::io::sys::empty_header()),
+                }),
             });
         }
-        Ok(UdpSocket { fd, posts: out })
+        Ok(UdpSocket {
+            fd,
+            posts: out,
+            v6: addr.is_ipv6(),
+        })
     }
 
     /// The raw fd.
@@ -114,10 +129,11 @@ impl UdpSocket {
         if post.armed {
             return Ok(());
         }
-        post.from_len = core::mem::size_of::<libc::sockaddr_storage>() as u32;
-        let msg = libc_msghdr_recv(post);
+        let data = super::tcp::exclusive(&mut post.data)?;
+        data.from_len = core::mem::size_of::<libc::sockaddr_storage>() as u32;
+        let msg = libc_msghdr_recv(data);
         let sqe = Sqe::recvmsg(self.fd, msg, 0);
-        let slot = rt.submit(sqe, tag, owner)?;
+        let slot = rt.submit_post(sqe, tag, owner, &post.data)?;
         post.reactor_slot = slot;
         post.armed = true;
         Ok(())
@@ -131,7 +147,9 @@ impl UdpSocket {
             .iter()
             .position(|p| p.reactor_slot == slot && p.armed)?;
         let post = &mut self.posts[idx];
+        let data = Rc::get_mut(&mut post.data)?;
         post.armed = false;
+        let post = data;
         if res <= 0 {
             return Some(Received {
                 bytes: Vec::new(),
@@ -139,7 +157,7 @@ impl UdpSocket {
             });
         }
         let len = res.min(post.pkt.len() as i32) as usize;
-        let from = decode_addr(&post.from, post.from_len);
+        let from = decode_addr(&post.from, post.hdr.msg_namelen);
         Some(Received {
             bytes: post.pkt[..len].to_vec(),
             from,
@@ -181,6 +199,8 @@ impl UdpSocket {
         owner: HandlerId,
         tag: u8,
     ) -> Result<SlotId, IoError> {
+        let lease = &mut send.0;
+        let send = super::tcp::exclusive(lease)?;
         if data.len() > send.buf.len() {
             return Err(IoError::Ring("udp send payload over slot size".into()));
         }
@@ -188,14 +208,15 @@ impl UdpSocket {
         let len = encode_addr(to, &mut send.to);
         let msg = libc_msghdr_send(send, len as usize, data.len());
         let sqe = Sqe::sendmsg(self.fd, msg, 0);
-        rt.submit(sqe, tag, owner)
+        rt.submit_post(sqe, tag, owner, lease)
     }
 }
 
 /// One send post: boxed buffer, destination, iovec and msghdr (stable
 /// addresses; the msghdr must live until `io_uring_enter` processes it).
+pub struct UdpSendPost(Rc<SendData>);
 #[derive(Debug)]
-pub struct UdpSendPost {
+struct SendData {
     buf: Box<[u8; crate::io::buf::BUF_SIZE]>,
     to: Box<SockStorage>,
     iov: Box<libc::iovec>,
@@ -206,21 +227,21 @@ impl UdpSendPost {
     /// A fresh send post.
     #[must_use]
     pub fn new() -> Self {
-        UdpSendPost {
+        UdpSendPost(Rc::new(SendData {
             buf: Box::new([0u8; crate::io::buf::BUF_SIZE]),
             to: Box::new(SockStorage::new()),
             iov: Box::new(libc::iovec {
                 iov_base: core::ptr::null_mut(),
                 iov_len: 0,
             }),
-            hdr: Box::new(unsafe { core::mem::zeroed() }),
-        }
+            hdr: Box::new(crate::io::sys::empty_header()),
+        }))
     }
 
     /// Buffer capacity.
     #[must_use]
     pub fn capacity(&self) -> usize {
-        self.buf.len()
+        crate::io::buf::BUF_SIZE
     }
 }
 
@@ -231,14 +252,14 @@ impl Default for UdpSendPost {
 }
 
 /// Builds the msghdr for a receive post (in the post's own boxed header).
-fn libc_msghdr_recv(post: &mut RecvPost) -> &mut libc::msghdr {
+fn libc_msghdr_recv(post: &mut RecvData) -> &mut libc::msghdr {
     // SAFETY: all fields are zeroed and pointers reference the boxed
     // elements of this post, which is fixed in memory (boxed) and not
     // reused until the CQE is reaped. The msghdr itself is boxed because
     // the kernel reads it at `io_uring_enter` time, after `post`
     // returned.
     let msg = &mut *post.hdr;
-    *msg = unsafe { core::mem::zeroed() };
+    *msg = crate::io::sys::empty_header();
     msg.msg_name = post.from.as_mut_sockaddr().cast();
     msg.msg_namelen = post.from_len;
     post.iov.iov_base = post.pkt.as_mut_ptr().cast();
@@ -253,11 +274,11 @@ fn libc_msghdr_recv(post: &mut RecvPost) -> &mut libc::msghdr {
 }
 
 /// Builds the msghdr for a send post (in the post's boxed header).
-fn libc_msghdr_send(send: &mut UdpSendPost, to_len: usize, data_len: usize) -> &mut libc::msghdr {
+fn libc_msghdr_send(send: &mut SendData, to_len: usize, data_len: usize) -> &mut libc::msghdr {
     // SAFETY: same as libc_msghdr_recv; the send post is boxed and stable
     // until its CQE is reaped. The iovec covers only the written prefix.
     let msg = &mut *send.hdr;
-    *msg = unsafe { core::mem::zeroed() };
+    *msg = crate::io::sys::empty_header();
     msg.msg_name = send.to.as_mut_sockaddr().cast();
     msg.msg_namelen = to_len as u32;
     send.iov.iov_base = send.buf.as_mut_ptr().cast();
@@ -266,3 +287,7 @@ fn libc_msghdr_send(send: &mut UdpSendPost, to_len: usize, data_len: usize) -> &
     msg.msg_iovlen = 1;
     msg
 }
+
+opaque_post_debug!(UdpSendPost);
+
+opaque_post_debug!(UdpSocket);

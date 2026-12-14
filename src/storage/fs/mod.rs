@@ -169,7 +169,7 @@ impl FileOps for UringFs {
     }
 
     fn size_of(&mut self, path: &Path) -> Result<u64, EngineIoError> {
-        let mut out = [0u8; 144];
+        let mut out = [0u8; 256];
         self.ring.statx(path, &mut out).map_err(EngineIoError::Io)?;
         Ok(crate::io::file::statx_size(&out))
     }
@@ -184,18 +184,20 @@ impl FileOps for UringFs {
         }
         let fd = self.open(path, OpenMode::Read)?;
         let mut buf = vec![0u8; size as usize];
-        let mut filled = 0usize;
-        while filled < buf.len() {
-            let n = self.read_at(fd, &mut buf[filled..], filled as u64)?;
-            if n == 0 {
-                break;
+        let result = (|| {
+            let mut filled = 0;
+            while let Some(rest) = buf.get_mut(filled..).filter(|s| !s.is_empty()) {
+                let n = self.read_at(fd, rest, filled as u64)?;
+                if n == 0 {
+                    return Err(EngineIoError::Io(IoError::Ring("short read".into())));
+                }
+                filled = filled.saturating_add(n);
             }
-            filled += n;
-        }
-        self.close(fd)?;
-        if filled < buf.len() {
-            return Err(EngineIoError::Io(IoError::Ring("short read".into())));
-        }
+            Ok(())
+        })();
+        let close = self.close(fd);
+        result?;
+        close?;
         Ok(buf)
     }
 }
@@ -204,23 +206,14 @@ impl FileOps for UringFs {
 /// builds behind the `host-fs` feature (plan section 7.9).
 #[cfg(feature = "host-fs")]
 #[derive(Debug, Default)]
-pub struct HostFs;
-
-#[cfg(feature = "host-fs")]
-impl HostFs {
-    fn borrowed(&self, fd: i32) -> std::fs::File {
-        // SAFETY: the fd was produced by `open` on this backend and stays
-        // open until `close`; the returned File handle is forgotten right
-        // after each call so it never closes the fd.
-        let file = unsafe { std::os::fd::FromRawFd::from_raw_fd(fd) };
-        file
-    }
+pub struct HostFs {
+    files: std::collections::BTreeMap<i32, std::fs::File>,
 }
 
 #[cfg(feature = "host-fs")]
 impl FileOps for HostFs {
     fn open(&mut self, path: &Path, mode: OpenMode) -> Result<i32, EngineIoError> {
-        use std::os::fd::IntoRawFd;
+        use std::os::fd::AsRawFd;
         let file = match mode {
             OpenMode::Read => std::fs::OpenOptions::new().read(true).open(path)?,
             OpenMode::WriteTrunc => std::fs::OpenOptions::new()
@@ -233,33 +226,31 @@ impl FileOps for HostFs {
                 .create_new(true)
                 .open(path)?,
         };
-        Ok(file.into_raw_fd())
+        let fd = file.as_raw_fd();
+        self.files.insert(fd, file);
+        Ok(fd)
     }
 
     fn read_at(&mut self, fd: i32, buf: &mut [u8], offset: u64) -> Result<usize, EngineIoError> {
-        let file = self.borrowed(fd);
-        let out = std::os::unix::fs::FileExt::read_at(&file, buf, offset);
-        core::mem::forget(file);
+        let file = self.files.get(&fd).ok_or(EngineIoError::Missing)?;
+        let out = std::os::unix::fs::FileExt::read_at(file, buf, offset);
         out.map_err(EngineIoError::Host)
     }
 
     fn write_at(&mut self, fd: i32, buf: &[u8], offset: u64) -> Result<usize, EngineIoError> {
-        let file = self.borrowed(fd);
-        let out = std::os::unix::fs::FileExt::write_at(&file, buf, offset);
-        core::mem::forget(file);
+        let file = self.files.get(&fd).ok_or(EngineIoError::Missing)?;
+        let out = std::os::unix::fs::FileExt::write_at(file, buf, offset);
         out.map_err(EngineIoError::Host)
     }
 
     fn fsync(&mut self, fd: i32) -> Result<(), EngineIoError> {
-        let file = self.borrowed(fd);
+        let file = self.files.get(&fd).ok_or(EngineIoError::Missing)?;
         let out = file.sync_all();
-        core::mem::forget(file);
         out.map_err(EngineIoError::Host)
     }
 
     fn close(&mut self, fd: i32) -> Result<(), EngineIoError> {
-        let file = self.borrowed(fd);
-        drop(file);
+        self.files.remove(&fd).ok_or(EngineIoError::Missing)?;
         Ok(())
     }
 
@@ -270,10 +261,25 @@ impl FileOps for HostFs {
     }
 
     fn read_all(&mut self, path: &Path, cap: usize) -> Result<Vec<u8>, EngineIoError> {
-        let size = self.size_of(path)?;
-        if size > cap as u64 {
+        use std::io::Read;
+        let limit = cap.checked_add(1).ok_or(EngineIoError::TooLarge)?;
+        let mut buf = Vec::new();
+        std::fs::File::open(path)
+            .map_err(|e| {
+                if e.kind() == std::io::ErrorKind::NotFound {
+                    EngineIoError::Missing
+                } else {
+                    EngineIoError::Host(e)
+                }
+            })?
+            .take(limit as u64)
+            .read_to_end(&mut buf)?;
+        if buf.is_empty() {
+            return Err(EngineIoError::Missing);
+        }
+        if buf.len() > cap {
             return Err(EngineIoError::TooLarge);
         }
-        std::fs::read(path).map_err(EngineIoError::Host)
+        Ok(buf)
     }
 }

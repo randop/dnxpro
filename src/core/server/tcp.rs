@@ -28,6 +28,8 @@ pub const TAG_IDLE: u8 = 48;
 pub struct TcpDnsConn {
     /// Accepted socket.
     pub fd: i32,
+    pub(super) generation: u64,
+    pub(super) closing: bool,
     /// Peer address.
     pub peer: SocketAddr,
     /// Receive post + its slot.
@@ -45,7 +47,7 @@ pub struct TcpDnsConn {
     /// Whether a write is in flight.
     pub writing: bool,
     /// Queued response bytes.
-    pub pending: Option<Vec<u8>>,
+    pub pending: std::collections::VecDeque<Vec<u8>>,
 }
 
 impl TcpDnsConn {
@@ -54,6 +56,8 @@ impl TcpDnsConn {
     pub fn new(fd: i32, peer: SocketAddr) -> Self {
         TcpDnsConn {
             fd,
+            generation: 0,
+            closing: false,
             peer,
             recv: TcpRecvPost::new(),
             recv_slot: None,
@@ -62,7 +66,7 @@ impl TcpDnsConn {
             idle_slot: None,
             read_buf: Vec::with_capacity(512),
             writing: false,
-            pending: None,
+            pending: Default::default(),
         }
     }
 
@@ -75,7 +79,10 @@ impl TcpDnsConn {
         self.recv_slot = Some(slot);
         match rt.arm_timeout(crate::io::timer::CONN_IDLE, TAG_IDLE, owner) {
             Ok(slot) => self.idle_slot = Some(slot),
-            Err(e) => return Err(e),
+            Err(e) => {
+                let _ = rt.cancel(slot);
+                return Err(e);
+            }
         }
         Ok(())
     }
@@ -87,11 +94,6 @@ impl TcpDnsConn {
     /// Returns a codec error when the frame violates the length rules.
     pub fn feed(&mut self, bytes: &[u8]) -> Result<Option<Message>, CodecError> {
         self.read_buf.extend_from_slice(bytes);
-        if self.read_buf.len() > CONN_BUFFER_CAP {
-            return Err(CodecError::Truncated {
-                what: "tcp stream over cap",
-            });
-        }
         if self.read_buf.len() < 2 {
             return Ok(None);
         }
@@ -101,6 +103,9 @@ impl TcpDnsConn {
             return Err(CodecError::Malformed("zero-length tcp frame"));
         }
         if self.read_buf.len() < 2 + len {
+            if self.read_buf.len() > CONN_BUFFER_CAP {
+                return Err(CodecError::Malformed("tcp tail over cap"));
+            }
             return Ok(None);
         }
         let message = Message::parse(&self.read_buf[2..2 + len])?;
@@ -114,17 +119,21 @@ impl TcpDnsConn {
     /// Returns a codec error when the message cannot be encoded.
     pub fn queue_reply(&mut self, message: &Message) -> Result<(), CodecError> {
         let mut body = Vec::with_capacity(512);
-        let len = message.encode(&mut body, 64 * 1024)?;
-        let mut framed = Vec::with_capacity(len + 2);
-        framed.extend_from_slice(&(len as u16).to_be_bytes());
+        if self.pending.len() >= 8 {
+            return Err(CodecError::Malformed("reply queue full"));
+        }
+        let len = u16::try_from(message.encode(&mut body, usize::from(u16::MAX))?)
+            .map_err(|_| CodecError::Malformed("frame too large"))?;
+        let mut framed = Vec::with_capacity(usize::from(len) + 2);
+        framed.extend_from_slice(&len.to_be_bytes());
         framed.extend_from_slice(&body);
-        self.pending = Some(framed);
+        self.pending.push_back(framed);
         Ok(())
     }
 
     /// Whether the connection is done and should close.
     #[must_use]
     pub fn should_close(&self) -> bool {
-        self.read_buf.is_empty() && self.pending.is_none() && !self.writing
+        self.read_buf.is_empty() && self.pending.is_empty() && !self.writing
     }
 }

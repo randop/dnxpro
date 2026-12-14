@@ -9,6 +9,17 @@
 //!
 //! Dependency direction: `io -> proto` only (plan section 5.4).
 
+// Formatting a post must never inspect bytes while the kernel owns them.
+macro_rules! opaque_post_debug {
+    ($post:ty) => {
+        impl std::fmt::Debug for $post {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.debug_struct(stringify!($post)).finish_non_exhaustive()
+            }
+        }
+    };
+}
+
 pub mod buf;
 pub mod event;
 pub mod file;

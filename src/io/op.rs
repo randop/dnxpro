@@ -15,7 +15,7 @@
 //! * `STATX` (Tier A, 5.10): `addr = path`, `len = mask`,
 //!   `off = &statx_buffer`, flags at byte 28.
 //! * `READ`/`WRITE`: `addr = buf`, `len`, `off = offset`.
-//! * `CONNECT`: `addr = sockaddr*`, `len = addrlen`.
+//! * `CONNECT`: `addr = sockaddr*`, `off = addrlen`, `len = 0`.
 
 use crate::io::sys::{self, opcode, KernelTimespec};
 
@@ -38,32 +38,31 @@ impl Sqe {
         &self.bytes
     }
 
-    /// Mutable raw bytes for carefully-verified ABI experiments.
-    ///
-    /// # Safety
-    /// The caller must keep the SQE layout valid for the opcode.
-    pub unsafe fn as_bytes_mut(&mut self) -> &mut [u8; 64] {
-        &mut self.bytes
+    fn put_u8(&mut self, offset: usize, value: u8) {
+        self.put(offset, &[value]);
     }
 
-    fn put_u8(&mut self, offset: usize, value: u8) {
-        self.bytes[offset] = value;
+    fn put(&mut self, offset: usize, bytes: &[u8]) {
+        self.bytes
+            .get_mut(offset..offset.saturating_add(bytes.len()))
+            .expect("field fits fixed 64-byte SQE")
+            .copy_from_slice(bytes);
     }
 
     fn put_u16(&mut self, offset: usize, value: u16) {
-        self.bytes[offset..offset + 2].copy_from_slice(&value.to_ne_bytes());
+        self.put(offset, &value.to_ne_bytes());
     }
 
     fn put_i32(&mut self, offset: usize, value: i32) {
-        self.bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        self.put(offset, &value.to_ne_bytes());
     }
 
     fn put_u32(&mut self, offset: usize, value: u32) {
-        self.bytes[offset..offset + 4].copy_from_slice(&value.to_ne_bytes());
+        self.put(offset, &value.to_ne_bytes());
     }
 
     fn put_u64(&mut self, offset: usize, value: u64) {
-        self.bytes[offset..offset + 8].copy_from_slice(&value.to_ne_bytes());
+        self.put(offset, &value.to_ne_bytes());
     }
 
     /// Byte offset of the per-op flags union (uapi: `rw_flags`,
@@ -102,17 +101,14 @@ impl Sqe {
     /// The timespec must stay valid until the CQE is reaped (AGENTS.md
     /// rule 3); the reactor timer slab owns it.
     ///
-    /// `count` must be at least 1 on the 5.10-class kernels this build
-    /// targets (a zero count is rejected with `-EINVAL`; verified
-    /// empirically — see docs/io-uring.md). With `count = 1` the timer
-    /// behaves as a pure deadline: unrelated completions do not fire it
-    /// early on this kernel, which the reactor tests pin.
+    /// Zero count selects a pure timer; positive counts also track completions.
     #[must_use]
-    pub fn timeout(ts: &KernelTimespec, count: u32, absolute: bool) -> Self {
+    pub fn timeout(ts: *const KernelTimespec, count: u32, absolute: bool) -> Self {
         let mut sqe = Sqe::default();
         sqe.set_opcode(opcode::TIMEOUT);
-        sqe.put_u64(16, ts as *const KernelTimespec as u64);
-        sqe.put_u32(24, count.max(1));
+        sqe.put_u64(16, ts as u64);
+        sqe.put_u64(8, u64::from(count));
+        sqe.put_u32(24, 1);
         let mut flags = 0u32;
         if absolute {
             flags |= sys::op_flags::TIMEOUT_ABS;
@@ -167,7 +163,7 @@ impl Sqe {
         sqe.set_opcode(opcode::CONNECT);
         sqe.put_i32(4, fd);
         sqe.put_u64(16, addr as u64);
-        sqe.put_u32(24, len);
+        sqe.put_u64(8, u64::from(len));
         sqe
     }
 
@@ -282,10 +278,11 @@ impl Sqe {
     ///
     /// The timespec must stay valid until the CQE is reaped.
     #[must_use]
-    pub fn link_timeout(ts: &KernelTimespec) -> Self {
+    pub fn link_timeout(ts: *const KernelTimespec) -> Self {
         let mut sqe = Sqe::default();
         sqe.set_opcode(opcode::LINK_TIMEOUT);
-        sqe.put_u64(16, ts as *const KernelTimespec as u64);
+        sqe.put_u32(24, 1);
+        sqe.put_u64(16, ts as u64);
         sqe
     }
 

@@ -63,10 +63,12 @@ pub fn load_all(config: &Config) -> Result<Vec<LocalRecord>, LocalError> {
 /// Returns a local error when the file is unreadable or over the cap.
 pub fn load_hosts(path: &Path) -> Result<Vec<LocalRecord>, LocalError> {
     let display = path.display().to_string();
-    let bytes = std::fs::read(path).map_err(|reason| LocalError::Read {
-        path: display.clone(),
-        reason,
-    })?;
+    let bytes = crate::io::file::read_bounded(path, HOSTS_FILE_CAP.saturating_add(1)).map_err(
+        |reason| LocalError::Read {
+            path: display.clone(),
+            reason: std::io::Error::other(reason),
+        },
+    )?;
     if bytes.len() > HOSTS_FILE_CAP {
         return Err(LocalError::TooLarge {
             path: display,
@@ -88,9 +90,16 @@ pub fn load_hosts(path: &Path) -> Result<Vec<LocalRecord>, LocalError> {
             continue;
         };
         for name in parts {
-            if name.len() > 255 || out.len() >= 10_000 {
+            if name.len() > 255 || crate::storage::key::name_to_wire(name).is_err() {
                 continue;
             }
+            if out.len() >= 10_000 {
+                return Err(LocalError::TooLarge {
+                    path: display,
+                    size: out.len().saturating_add(1),
+                });
+            }
+            let name = name.strip_suffix('.').unwrap_or(name);
             match ip {
                 std::net::IpAddr::V4(v4) => out.push(local_a(name, v4)),
                 std::net::IpAddr::V6(v6) => out.push(local_aaaa(name, v6)),

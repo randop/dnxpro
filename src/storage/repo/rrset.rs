@@ -23,6 +23,15 @@ pub fn put(
             cap: MAX_NAME,
         });
     }
+    // An RRset must fit the v1 DNS section record budget.
+    const MAX_ENTRIES: usize = 128;
+    if value.canonical_rdata.len() > MAX_ENTRIES {
+        return Err(StorageError::TooLarge {
+            what: "RRset entries",
+            size: value.canonical_rdata.len(),
+            cap: MAX_ENTRIES,
+        });
+    }
     for rdata in &value.canonical_rdata {
         if rdata.len() > MAX_CANONICAL_RDATA {
             return Err(StorageError::TooLarge {

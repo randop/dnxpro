@@ -32,65 +32,104 @@ impl Scope {
     }
 }
 
-/// Configured tokens.
-#[derive(Debug, Clone, Default)]
-pub struct Tokens {
-    /// Read-scope tokens.
-    pub read: Vec<String>,
-    /// Admin-scope tokens.
-    pub admin: Vec<String>,
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+#[derive(Clone)]
+struct Entry {
+    salt: [u8; 16],
+    digest: [u8; 32],
+    scope: Scope,
 }
-
+/// Scoped salted digests. No bearer values survive startup.
+#[derive(Clone, Default)]
+pub struct Tokens(Vec<Entry>);
+impl std::fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("Tokens").field(&self.0.len()).finish()
+    }
+}
+fn hash(salt: &[u8; 16], token: &str) -> [u8; 32] {
+    Sha256::new()
+        .chain_update(salt)
+        .chain_update(token.as_bytes())
+        .finalize()
+        .into()
+}
 impl Tokens {
-    /// Whether any token is configured.
-    #[must_use]
-    pub fn configured(&self) -> bool {
-        !self.read.is_empty() || !self.admin.is_empty()
+    pub(super) fn add(&mut self, scope: Scope, value: &str) -> Result<(), super::ApiError> {
+        if value.is_empty() || self.0.len() >= 256 {
+            return Err(super::ApiError(
+                "empty token or token limit exceeded".into(),
+            ));
+        }
+        let mut salt = [0; 16];
+        crate::io::sys::getrandom(&mut salt)
+            .map_err(|_| super::ApiError("token salt generation failed".into()))?;
+        self.0.push(Entry {
+            salt,
+            digest: hash(&salt, value),
+            scope,
+        });
+        Ok(())
     }
-
-    /// Evaluates the Authorization header.
-    #[must_use]
-    pub fn check(&self, header_value: Option<&str>) -> AuthVerdict {
+    /// Load one `scope:salt_hex:sha256_hex` entry.
+    pub(super) fn load_entry(&mut self, line: &str) -> Result<(), super::ApiError> {
+        fn hex<const N: usize>(s: &str) -> Option<[u8; N]> {
+            if s.len() != N * 2 {
+                return None;
+            }
+            let mut out = [0; N];
+            for (byte, pair) in out.iter_mut().zip(s.as_bytes().chunks_exact(2)) {
+                *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+            }
+            Some(out)
+        }
+        let bad = || super::ApiError("invalid token file entry".into());
+        let mut fields = line.split(':');
+        let scope = match fields.next() {
+            Some("admin") => Scope::Admin,
+            Some("read") => Scope::Read,
+            _ => return Err(bad()),
+        };
+        let salt = fields.next().and_then(hex).ok_or_else(bad)?;
+        let digest = fields.next().and_then(hex).ok_or_else(bad)?;
+        if fields.next().is_some() || self.0.len() >= 256 {
+            return Err(bad());
+        }
+        self.0.push(Entry {
+            salt,
+            digest,
+            scope,
+        });
+        Ok(())
+    }
+    /// Whether access requires a token.
+    pub fn configured(&self) -> bool {
+        !self.0.is_empty()
+    }
+    /// Compare all candidates before selecting the highest granted scope.
+    pub fn check(&self, header: Option<&str>) -> AuthVerdict {
         if !self.configured() {
-            // No tokens configured: loopback trust model (plan 12.6).
             return AuthVerdict::Granted(Scope::Admin);
         }
-        let Some(value) = header_value else {
+        let Some(token) = header.and_then(|h| h.strip_prefix("Bearer ")) else {
             return AuthVerdict::Missing;
         };
-        let Some(token) = value.strip_prefix("Bearer ") else {
-            return AuthVerdict::Missing;
-        };
-        if self
-            .admin
-            .iter()
-            .any(|candidate| constant_time_eq(candidate.as_bytes(), token.as_bytes()))
-        {
-            return AuthVerdict::Granted(Scope::Admin);
+        let mut mask = 0u8;
+        for entry in &self.0 {
+            let equal = entry.digest.ct_eq(&hash(&entry.salt, token));
+            mask |= equal.unwrap_u8() << u8::from(entry.scope == Scope::Admin);
         }
-        if self
-            .read
-            .iter()
-            .any(|candidate| constant_time_eq(candidate.as_bytes(), token.as_bytes()))
-        {
-            return AuthVerdict::Granted(Scope::Read);
+        match mask {
+            0 => AuthVerdict::Invalid,
+            1 => AuthVerdict::Granted(Scope::Read),
+            _ => AuthVerdict::Granted(Scope::Admin),
         }
-        AuthVerdict::Invalid
     }
 }
-
-/// Constant-time equality (double-length comparison that cannot leak
-/// which byte mismatched).
-#[must_use]
+/// Compare equal-length byte slices in constant time.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (x, y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    bool::from(a.ct_eq(b))
 }
 
 #[cfg(test)]
@@ -99,10 +138,11 @@ mod tests {
 
     #[test]
     fn token_scopes_and_constant_time_compare() {
-        let tokens = Tokens {
-            read: vec!["read-token".into()],
-            admin: vec!["admin-token".into()],
-        };
+        let mut tokens = Tokens::default();
+        tokens.add(Scope::Read, "read-token").expect("read scope");
+        tokens
+            .add(Scope::Admin, "admin-token")
+            .expect("admin scope");
         assert_eq!(
             tokens.check(Some("Bearer read-token")),
             AuthVerdict::Granted(Scope::Read)

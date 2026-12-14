@@ -8,7 +8,7 @@
 //! parked until the durable commit completes (flush-on-commit, plan section
 //! 9.6).
 
-use crate::core::codec::{rtype, Message, RData, Rcode};
+use crate::core::codec::{Message, RData, Rcode};
 use crate::core::shared::{ParkedKind, Role, Shared};
 use crate::proto::control as ctl;
 use crate::proto::control::{
@@ -57,6 +57,9 @@ pub fn dispatch(
                 Ok(DispatchOutcome::Immediate(cache_stat_response(shared)))
             }
             Some(ctl::cache_request::Op::FLUSH) => {
+                if !role_ok(Role::Admin) {
+                    return Err(Code::PERMISSION_DENIED);
+                }
                 Ok(DispatchOutcome::Immediate(cache_flush(shared)))
             }
         },
@@ -132,7 +135,11 @@ pub fn dispatch(
             )))
         }
         request::Body::Log(req) => {
-            if !role_ok(Role::Read) {
+            if !role_ok(if req.level.is_empty() {
+                Role::Read
+            } else {
+                Role::Admin
+            }) {
                 return Err(Code::PERMISSION_DENIED);
             }
             Ok(DispatchOutcome::Immediate(log_response(
@@ -227,6 +234,25 @@ fn cache_flush(shared: &mut Shared) -> Response {
 }
 
 fn zone_list_response(shared: &mut Shared) -> Response {
+    let mut counts: std::collections::BTreeMap<&str, u32> = shared
+        .cache
+        .zone_table()
+        .iter()
+        .map(|z| (z.zone.as_str(), 0))
+        .collect();
+    for record in shared.cache.record_set() {
+        let mut name = record.name();
+        loop {
+            if let Some(n) = counts.get_mut(name) {
+                *n = n.saturating_add(1);
+            }
+            let Some((_, tail)) = name.split_once('.') else {
+                break;
+            };
+            name = tail;
+        }
+    }
+
     ctl::ok(
         0,
         ctl::ZoneResponse {
@@ -237,12 +263,7 @@ fn zone_list_response(shared: &mut Shared) -> Response {
                 .map(|zone| ctl::ZoneInfo {
                     zone: zone.zone.clone(),
                     authoritative: zone.authoritative,
-                    records: shared
-                        .cache
-                        .record_set()
-                        .iter()
-                        .filter(|r| zone_matches(&zone.zone, r.name()))
-                        .count() as u32,
+                    records: counts.get(zone.zone.as_str()).copied().unwrap_or_default(),
                     ..ctl::ZoneInfo::default()
                 })
                 .collect(),
@@ -276,9 +297,9 @@ fn query_response(shared: &mut Shared, request_id: u64, query: &QueryRequest) ->
     let start = Instant::now();
     // Admin-data queries are answered from the RAM index (plan section
     // 8.6: steady-state lookups never touch disk).
-    let found: Vec<ctl::QueryAnswer> = shared
-        .cache
-        .lookup_all(&query.name)
+    let owner = shared.cache.lookup_all(&query.name);
+    let exists = !owner.is_empty();
+    let found: Vec<ctl::QueryAnswer> = owner
         .into_iter()
         .filter(|rr| query.rtype == 0 || u32::from(rr.rtype) == query.rtype)
         .map(|rr| ctl::QueryAnswer {
@@ -289,7 +310,7 @@ fn query_response(shared: &mut Shared, request_id: u64, query: &QueryRequest) ->
             ..ctl::QueryAnswer::default()
         })
         .collect();
-    let rcode = if found.is_empty() {
+    let rcode = if !exists {
         match shared.cache.zone_for(&query.name) {
             Some(zone) if zone.authoritative => 3u32, // NXDOMAIN (D-22)
             _ => 0u32,
@@ -351,7 +372,13 @@ fn record_put(
     request_id: u64,
     record: &RecordPut,
 ) -> Result<DispatchOutcome, Code> {
+    let rtype = u16::try_from(record.rtype).map_err(|_| Code::INVALID_ARGUMENT)?;
+    let class = u16::try_from(record.rclass).map_err(|_| Code::INVALID_ARGUMENT)?;
+    for label in [&record.zone, &record.name] {
+        crate::storage::key::name_to_wire(label).map_err(|_| Code::INVALID_ARGUMENT)?;
+    }
     let name = qualify(&record.zone, &record.name);
+    crate::storage::key::name_to_wire(&name).map_err(|_| Code::INVALID_ARGUMENT)?;
     if name.is_empty() || name.len() > 255 {
         return Err(Code::INVALID_ARGUMENT);
     }
@@ -363,13 +390,7 @@ fn record_put(
         if len == 0 || len > 64 * 1024 {
             return Err(Code::INVALID_ARGUMENT);
         }
-        // Reject addresses that cannot be the rdata of the claimed type.
-        if record.rtype == u32::from(rtype::A) && len != 4 {
-            return Err(Code::INVALID_ARGUMENT);
-        }
-        if record.rtype == u32::from(rtype::AAAA) && len != 16 {
-            return Err(Code::INVALID_ARGUMENT);
-        }
+        crate::core::codec::parse_rdata(rtype, rdata).map_err(|_| Code::INVALID_ARGUMENT)?;
     }
     let value = crate::proto::storage::RrsetValue {
         schema_version: crate::proto::storage::SCHEMA_VERSION,
@@ -381,8 +402,8 @@ fn record_put(
     shared.submit_record_put(
         &record.zone.to_ascii_lowercase(),
         &name,
-        record.rtype as u16,
-        record.rclass as u16,
+        rtype,
+        class,
         &value,
     )?;
     Ok(DispatchOutcome::Deferred {
@@ -396,8 +417,14 @@ fn record_delete(
     request_id: u64,
     record: &RecordDelete,
 ) -> Result<DispatchOutcome, Code> {
+    let rtype = u16::try_from(record.rtype).map_err(|_| Code::INVALID_ARGUMENT)?;
+    let class = u16::try_from(record.rclass).map_err(|_| Code::INVALID_ARGUMENT)?;
+    for label in [&record.zone, &record.name] {
+        crate::storage::key::name_to_wire(label).map_err(|_| Code::INVALID_ARGUMENT)?;
+    }
     let name = qualify(&record.zone, &record.name);
-    shared.submit_record_delete(&name, record.rtype as u16, record.rclass as u16)?;
+    crate::storage::key::name_to_wire(&name).map_err(|_| Code::INVALID_ARGUMENT)?;
+    shared.submit_record_delete(&name, rtype, class)?;
     Ok(DispatchOutcome::Deferred {
         request_id,
         kind: ParkedKind::RecordDelete,
@@ -435,13 +462,22 @@ fn record_list_response(shared: &mut Shared, request_id: u64, list: &RecordList)
             }),
         }
     }
-    ctl::ok(
+    let reply = ctl::ok(
         request_id,
         ctl::RecordResponse {
             records,
             ..ctl::RecordResponse::default()
         },
-    )
+    );
+    if buffa::Message::encoded_len(&reply) as usize > ctl::MAX_PAYLOAD {
+        ctl::err(
+            request_id,
+            Code::RESOURCE_EXHAUSTED,
+            "record list exceeds response limit",
+        )
+    } else {
+        reply
+    }
 }
 
 fn config_reload(shared: &mut Shared, request_id: u64) -> Response {
@@ -571,7 +607,7 @@ fn zone_matches(zone: &str, name: &str) -> bool {
 
 /// Turns `(zone, name)` into a fully-qualified lowercase owner name.
 fn qualify(zone: &str, name: &str) -> String {
-    let zone = zone.to_ascii_lowercase();
+    let zone = zone.trim_end_matches('.').to_ascii_lowercase();
     let name = name.trim_end_matches('.').to_ascii_lowercase();
     if name.is_empty() {
         return zone;
@@ -579,7 +615,7 @@ fn qualify(zone: &str, name: &str) -> String {
     if name.ends_with(&zone) && zone.is_empty() {
         return name;
     }
-    if !zone.is_empty() && (name == zone || name.ends_with(&zone)) {
+    if !zone.is_empty() && zone_matches(&zone, &name) {
         return name;
     }
     if !zone.is_empty() {

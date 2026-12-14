@@ -66,11 +66,16 @@ impl fmt::Display for CodecError {
 impl std::error::Error for CodecError {}
 
 /// A domain name in uncompressed wire form (label-length prefixed).
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Name {
     wire: Vec<u8>,
 }
 
+impl Default for Name {
+    fn default() -> Self {
+        Self::root()
+    }
+}
 impl Name {
     /// A name from dotted text (`a.b.example`); lowercased.
     ///
@@ -89,7 +94,7 @@ impl Name {
             wire.push(label.len() as u8);
             wire.extend_from_slice(label.as_bytes());
         }
-        if wire.len() > MAX_NAME {
+        if wire.len() >= MAX_NAME {
             return Err(CodecError::NameTooLong {
                 what: "name",
                 size: wire.len(),
@@ -119,7 +124,15 @@ impl Name {
         while pos < self.wire.len() && self.wire[pos] != 0 {
             let len = self.wire[pos] as usize;
             let label = &self.wire[pos + 1..pos + 1 + len];
-            out.push_str(&String::from_utf8_lossy(label).to_ascii_lowercase());
+            for &byte in label {
+                match byte {
+                    b'.' | b'\\' | 0..=31 | 127..=255 => {
+                        use std::fmt::Write;
+                        let _ = write!(out, "\\{byte:03}");
+                    }
+                    _ => out.push(char::from(byte.to_ascii_lowercase())),
+                }
+            }
             out.push('.');
             pos += 1 + len;
         }
@@ -149,7 +162,7 @@ impl Name {
     /// The number of labels (root = 0).
     #[must_use]
     pub fn label_count(&self) -> usize {
-        self.wire.iter().filter(|&&b| b != 0).count()
+        suffix_starts(&self.wire).len()
     }
 }
 
@@ -361,7 +374,7 @@ impl RData {
                 out.extend_from_slice(&priority.to_be_bytes());
                 out.extend_from_slice(&weight.to_be_bytes());
                 out.extend_from_slice(&port.to_be_bytes());
-                compress.encode_name(out, target);
+                out.extend_from_slice(target.wire());
             }
             RData::Opt {
                 payload: _,
@@ -497,14 +510,22 @@ impl Message {
             compress.encode_name(&mut body, &rr.name);
             body.extend_from_slice(&rr.rtype.to_be_bytes());
             body.extend_from_slice(&rr.rclass.to_be_bytes());
-            body.extend_from_slice(&rr.ttl.to_be_bytes());
-            let mut rdata = Vec::new();
-            rr.rdata.encode(&mut rdata, &mut compress);
-            if rdata.len() > usize::from(u16::MAX) {
-                return Err(CodecError::Malformed("rdata length"));
-            }
-            body.extend_from_slice(&(rdata.len() as u16).to_be_bytes());
-            body.extend_from_slice(&rdata);
+            let ttl = match &rr.rdata {
+                RData::Opt { ext, .. } => {
+                    (*ext & 0x00ff_ffff) | (u32::from(self.rcode.to_u16() >> 4) << 24)
+                }
+                _ => rr.ttl,
+            };
+            body.extend_from_slice(&ttl.to_be_bytes());
+            let at = body.len();
+            body.extend_from_slice(&[0, 0]);
+            let start = body.len();
+            rr.rdata.encode(&mut body, &mut compress);
+            let len = u16::try_from(body.len().saturating_sub(start))
+                .map_err(|_| CodecError::Malformed("rdata length"))?;
+            body.get_mut(at..start)
+                .expect("reserved RDLENGTH")
+                .copy_from_slice(&len.to_be_bytes());
         }
         if body.len() > cap || body.len() > MAX_MESSAGE {
             return Err(CodecError::Truncated {
@@ -570,7 +591,8 @@ impl Message {
                 if rtype == rtype::OPT {
                     // The OPT payload size travels in CLASS (RFC 6891);
                     // the reader cannot see it, so fix it up here.
-                    if let RData::Opt { payload, .. } = &mut rdata {
+                    if let RData::Opt { payload, ext, .. } = &mut rdata {
+                        *ext = ttl;
                         *payload = rclass;
                     }
                 }
@@ -587,6 +609,12 @@ impl Message {
         read_section(&mut parser, ancount, &mut out.answers)?;
         read_section(&mut parser, nscount, &mut out.authorities)?;
         read_section(&mut parser, addcount, &mut out.additionals)?;
+        if let Some(high) = out.additionals.iter().find_map(|rr| match rr.rdata {
+            RData::Opt { ext, .. } => Some(ext.to_be_bytes()[0]),
+            _ => None,
+        }) {
+            out.rcode = Rcode::from_u16((u16::from(high) << 4) | rcode.to_u16());
+        }
         Ok(out)
     }
 }
@@ -718,7 +746,7 @@ impl Parser<'_> {
             }
             wire.push(len);
             wire.extend_from_slice(&self.data[start..stop]);
-            if wire.len() > MAX_NAME {
+            if wire.len() >= MAX_NAME {
                 return Err(CodecError::NameTooLong {
                     what: "name",
                     size: wire.len(),
@@ -750,7 +778,7 @@ impl Parser<'_> {
             rtype::CNAME | rtype::NS | rtype::PTR if rdlength >= 1 => {
                 let saved = self.pos;
                 let name = self.read_name()?;
-                if self.pos > end {
+                if self.pos != end {
                     self.pos = saved;
                     return Err(CodecError::BadRdata("name rdata over rdlength"));
                 }
@@ -769,7 +797,7 @@ impl Parser<'_> {
                 let retry = self.read_u32("retry")?;
                 let expire = self.read_u32("expire")?;
                 let minimum = self.read_u32("minimum")?;
-                if self.pos > end {
+                if self.pos != end {
                     return Err(CodecError::BadRdata("soa"));
                 }
                 self.pos = end;
@@ -786,7 +814,7 @@ impl Parser<'_> {
             rtype::MX if rdlength >= 3 => {
                 let preference = self.read_u16("mx pref")?;
                 let exchange = self.read_name()?;
-                if self.pos > end {
+                if self.pos != end {
                     return Err(CodecError::BadRdata("mx"));
                 }
                 self.pos = end;
@@ -816,7 +844,7 @@ impl Parser<'_> {
                 let weight = self.read_u16("srv weight")?;
                 let port = self.read_u16("srv port")?;
                 let target = self.read_name()?;
-                if self.pos > end {
+                if self.pos != end {
                     return Err(CodecError::BadRdata("srv"));
                 }
                 self.pos = end;
@@ -832,6 +860,14 @@ impl Parser<'_> {
                 ext: 0,
                 options: self.data[self.pos..end].to_vec(),
             },
+            rtype::A
+            | rtype::AAAA
+            | rtype::CNAME
+            | rtype::PTR
+            | rtype::NS
+            | rtype::SOA
+            | rtype::MX
+            | rtype::SRV => return Err(CodecError::BadRdata("invalid length")),
             _ => RData::Opaque(self.data[self.pos..end].to_vec()),
         };
         self.pos = end;
@@ -919,4 +955,83 @@ fn suffix_starts(wire: &[u8]) -> Vec<usize> {
     }
     out.reverse();
     out
+}
+
+#[cfg(test)]
+mod regressions {
+    use super::*;
+    #[test]
+    fn name_limits_and_literal_dots() {
+        assert_eq!(Name::default().wire(), &[0]);
+        assert_eq!(Name::default().label_count(), 0);
+        let name = format!(
+            "{}{}",
+            format!("{}.", "x".repeat(63)).repeat(3),
+            "y".repeat(61)
+        );
+        let max = Name::from_dotted(&name).expect("255 bytes");
+        assert_eq!(max.label_count(), 4);
+        assert_eq!(max.wire().len(), 255);
+        assert!(
+            Name::from_dotted(&format!("{name}z")).is_err(),
+            "256 bytes must fail"
+        );
+        let label = Name {
+            wire: b"\x03a.b\x00".to_vec(),
+        };
+        assert_eq!(label.label_count(), 1);
+        assert!(
+            !label.canonical_dotted().contains('.'),
+            "literal dot cannot start a suffix"
+        );
+    }
+    #[test]
+    fn compressed_names_and_extended_status_roundtrip() {
+        let mut m = Message::query(42, "a.example", rtype::A).expect("query");
+        let alias = Name::from_dotted("b.example").expect("alias");
+        m.answers.push(ResourceRecord {
+            name: m.question.clone().expect("question").name,
+            rtype: rtype::CNAME,
+            rclass: 1,
+            ttl: 7,
+            rdata: RData::Cname(alias.clone()),
+        });
+        m.answers.push(ResourceRecord {
+            name: alias,
+            rtype: rtype::A,
+            rclass: 1,
+            ttl: 11,
+            rdata: RData::A([127, 0, 0, 1]),
+        });
+        m.rcode = Rcode::Other(35);
+        m.additionals.push(ResourceRecord {
+            name: Name::root(),
+            rtype: rtype::OPT,
+            rclass: 1232,
+            ttl: 0,
+            rdata: RData::Opt {
+                payload: 1232,
+                ext: 0x0001_8000,
+                options: vec![],
+            },
+        });
+        let mut bytes = vec![];
+        m.encode(&mut bytes, 512).expect("encode");
+        // An independent decoder must follow the pointer into CNAME RDATA.
+        let reference =
+            hickory_proto::op::Message::from_vec(&bytes).expect("Hickory parses compressed answer");
+        assert_eq!(
+            reference.answers.last().expect("address").name.to_ascii(),
+            "b.example."
+        );
+        let decoded = Message::parse(&bytes).expect("parse compressed answer");
+        assert_eq!(decoded.answers, m.answers);
+        assert_eq!(decoded.rcode, m.rcode);
+        assert_eq!(decoded.additionals.first().expect("OPT").ttl, 0x0201_8000);
+        assert!(parse_rdata(rtype::A, &[1, 2, 3]).is_err(), "short address");
+        assert!(
+            parse_rdata(rtype::CNAME, &[0, 1]).is_err(),
+            "trailing bytes"
+        );
+    }
 }

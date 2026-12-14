@@ -59,6 +59,9 @@ pub enum Render {
 /// Authorize and route one request.
 #[must_use]
 pub fn route(request: &HttpRequest, auth: &AuthVerdict) -> Route {
+    if denied(auth, Scope::Read) {
+        return auth_denied(auth);
+    }
     let path = percent_decode(request.path());
     let method = request.method.as_str();
     match (method, path.as_str()) {
@@ -73,7 +76,7 @@ pub fn route(request: &HttpRequest, auth: &AuthVerdict) -> Route {
             .into(),
             Render::Cache,
         ),
-        ("POST", "/cache/flush") => read_route(
+        ("POST", "/cache/flush") => admin_route(
             auth,
             CacheRequest {
                 op: ctl::cache_request::Op::FLUSH.into(),
@@ -108,30 +111,34 @@ pub fn route(request: &HttpRequest, auth: &AuthVerdict) -> Route {
         ("POST", "/shutdown") => {
             admin_route(auth, ShutdownRequest::default().into(), Render::Empty)
         }
-        ("GET", "/query") => query_route(request),
-        ("GET", records_path) if records_path.contains("/records") => {
-            records_list(records_path, auth)
+        ("GET", "/query") => query_route(request, auth),
+        _ => {
+            let segments: Vec<_> = path.split('/').collect();
+            match (method, segments.as_slice()) {
+                (_, ["", "zones", "", ..]) | (_, ["", "zones", _, "records", ""]) => {
+                    bad_request("zone and record name required")
+                }
+                ("PUT", ["", "zones", zone]) => zone_put(request, zone, auth),
+                ("DELETE", ["", "zones", zone]) => zone_delete(zone, auth),
+                ("GET", ["", "zones", zone, "records"]) => records_list(zone, auth),
+                ("PUT", ["", "zones", zone, "records", name]) => {
+                    record_put(request, zone, name, auth)
+                }
+                ("DELETE", ["", "zones", zone, "records", name]) => {
+                    record_delete(request, zone, name, auth)
+                }
+                _ => Route::Static {
+                    status: 404,
+                    reason: "Not Found",
+                    body: crate::api::problem::problem(
+                        404,
+                        "Not Found",
+                        "unknown route; see docs/openapi.yaml",
+                        &path,
+                    ),
+                },
+            }
         }
-        ("PUT", records_path) if records_path.contains("/records") => {
-            record_put(request, records_path, auth)
-        }
-        ("DELETE", records_path) if records_path.contains("/records") => {
-            record_delete(request, records_path, auth)
-        }
-        ("PUT", zone_path) if zone_path.starts_with("/zones/") => {
-            zone_put(request, zone_path, auth)
-        }
-        ("DELETE", zone_path) if zone_path.starts_with("/zones/") => zone_delete(zone_path, auth),
-        _ => Route::Static {
-            status: 404,
-            reason: "Not Found",
-            body: crate::api::problem::problem(
-                404,
-                "Not Found",
-                "unknown route; see docs/openapi.yaml",
-                &path,
-            ),
-        },
     }
 }
 
@@ -184,7 +191,10 @@ fn auth_denied(auth: &AuthVerdict) -> Route {
     }
 }
 
-fn query_route(request: &HttpRequest) -> Route {
+fn query_route(request: &HttpRequest, auth: &AuthVerdict) -> Route {
+    if denied(auth, Scope::Read) {
+        return auth_denied(auth);
+    }
     let query = request.query();
     let mut name = String::new();
     let mut rtype = 1u32;
@@ -193,7 +203,10 @@ fn query_route(request: &HttpRequest) -> Route {
         match key {
             "name" => name = percent_decode(value),
             "type" => {
-                rtype = type_number(&percent_decode(value)).unwrap_or(1);
+                let Some(number) = type_number(&percent_decode(value)) else {
+                    return bad_request("invalid type");
+                };
+                rtype = number;
             }
             _ => {}
         }
@@ -221,8 +234,11 @@ fn query_route(request: &HttpRequest) -> Route {
     }
 }
 
-fn zone_put(request: &HttpRequest, zone_path: &str, auth: &AuthVerdict) -> Route {
-    let zone = percent_decode(zone_path.strip_prefix("/zones/").unwrap_or_default());
+fn zone_put(request: &HttpRequest, zone: &str, auth: &AuthVerdict) -> Route {
+    if denied(auth, Scope::Admin) {
+        return auth_denied(auth);
+    }
+    let zone = zone.to_owned();
     if zone.is_empty() {
         return bad_request("zone name required");
     }
@@ -247,8 +263,11 @@ fn zone_put(request: &HttpRequest, zone_path: &str, auth: &AuthVerdict) -> Route
     )
 }
 
-fn zone_delete(zone_path: &str, auth: &AuthVerdict) -> Route {
-    let zone = percent_decode(zone_path.strip_prefix("/zones/").unwrap_or_default());
+fn zone_delete(zone: &str, auth: &AuthVerdict) -> Route {
+    if denied(auth, Scope::Admin) {
+        return auth_denied(auth);
+    }
+    let zone = zone.to_owned();
     if zone.is_empty() {
         return bad_request("zone name required");
     }
@@ -268,10 +287,9 @@ fn zone_delete(zone_path: &str, auth: &AuthVerdict) -> Route {
     )
 }
 
-fn records_list(records_path: &str, auth: &AuthVerdict) -> Route {
-    let zone = zone_of_records(records_path);
+fn records_list(zone: &str, auth: &AuthVerdict) -> Route {
     let list = RecordList {
-        zone: percent_decode(&zone),
+        zone: zone.to_owned(),
         ..RecordList::default()
     };
     read_route(
@@ -285,8 +303,10 @@ fn records_list(records_path: &str, auth: &AuthVerdict) -> Route {
     )
 }
 
-fn record_put(request: &HttpRequest, records_path: &str, auth: &AuthVerdict) -> Route {
-    let (zone, name) = split_records_path(records_path);
+fn record_put(request: &HttpRequest, zone: &str, name: &str, auth: &AuthVerdict) -> Route {
+    if denied(auth, Scope::Admin) {
+        return auth_denied(auth);
+    }
     let body = match json::parse(&String::from_utf8_lossy(&request.body)) {
         Ok(value) => value,
         Err(_) => return bad_request("invalid JSON body"),
@@ -304,12 +324,23 @@ fn record_put(request: &HttpRequest, records_path: &str, auth: &AuthVerdict) -> 
     if rdata.is_empty() || rdata.len() > 64 * 1024 {
         return bad_request("rdata length out of range");
     }
+    let Ok(rtype) = u16::try_from(rtype) else {
+        return bad_request("invalid type");
+    };
+    let ttl = if json::member(&body, "ttl").is_none() {
+        300
+    } else {
+        let Some(ttl) = json::member_u64(&body, "ttl").and_then(|n| u32::try_from(n).ok()) else {
+            return bad_request("invalid ttl");
+        };
+        ttl
+    };
     let record = RecordPut {
-        zone: percent_decode(&zone),
-        name: percent_decode(&name),
-        rtype: u32::try_from(rtype).unwrap_or(1),
+        zone: zone.to_owned(),
+        name: name.to_owned(),
+        rtype: u32::from(rtype),
         rclass: 1,
-        ttl: u32::try_from(json::member_u64(&body, "ttl").unwrap_or(300)).unwrap_or(300),
+        ttl,
         rdata: vec![rdata],
         expected_generation: 0,
         ..RecordPut::default()
@@ -325,18 +356,23 @@ fn record_put(request: &HttpRequest, records_path: &str, auth: &AuthVerdict) -> 
     )
 }
 
-fn record_delete(request: &HttpRequest, records_path: &str, auth: &AuthVerdict) -> Route {
-    let (zone, name) = split_records_path(records_path);
+fn record_delete(request: &HttpRequest, zone: &str, name: &str, auth: &AuthVerdict) -> Route {
+    if denied(auth, Scope::Admin) {
+        return auth_denied(auth);
+    }
     let mut rtype = 1u32;
     for pair in request.query().split('&') {
         let (key, value) = pair.split_once('=').unwrap_or((pair, ""));
         if key == "type" {
-            rtype = type_number(&percent_decode(value)).unwrap_or(255);
+            let Some(number) = type_number(&percent_decode(value)) else {
+                return bad_request("invalid type");
+            };
+            rtype = number;
         }
     }
     let record = RecordDelete {
-        zone: percent_decode(&zone),
-        name: percent_decode(&name),
+        zone: zone.to_owned(),
+        name: name.to_owned(),
         rtype,
         rclass: 1,
         expected_generation: 0,
@@ -361,26 +397,6 @@ fn bad_request(detail: &str) -> Route {
     }
 }
 
-fn zone_of_records(records_path: &str) -> String {
-    // /zones/{zone}/records[?...]
-    let stripped = records_path.strip_prefix("/zones/").unwrap_or(records_path);
-    match stripped.find("/records") {
-        Some(cut) => stripped[..cut].to_owned(),
-        None => stripped.to_owned(),
-    }
-}
-
-fn split_records_path(records_path: &str) -> (String, String) {
-    let stripped = records_path.strip_prefix("/zones/").unwrap_or(records_path);
-    match stripped.find("/records/") {
-        Some(cut) => (
-            stripped[..cut].to_owned(),
-            stripped[cut + "/records/".len()..].to_owned(),
-        ),
-        None => (stripped.to_owned(), String::new()),
-    }
-}
-
 fn type_number(text: &str) -> Option<u32> {
     match text.to_ascii_uppercase().as_str() {
         "A" => Some(1),
@@ -392,7 +408,7 @@ fn type_number(text: &str) -> Option<u32> {
         "AAAA" => Some(28),
         "SRV" => Some(33),
         "ANY" => Some(255),
-        other => other.parse().ok(),
+        other => other.parse::<u16>().ok().map(u32::from),
     }
 }
 
@@ -423,4 +439,31 @@ fn hex_decode(text: &str) -> Option<Vec<u8>> {
         out.push(byte);
     }
     Some(out)
+}
+
+#[test]
+fn authorize_before_body_validation_and_reject_invalid_targets() {
+    let read = AuthVerdict::Granted(Scope::Read);
+    let admin = AuthVerdict::Granted(Scope::Admin);
+    for (method, target, auth, expected) in [
+        ("GET", "/query", AuthVerdict::Missing, 401),
+        ("PUT", "/zones/example", read, 403),
+        ("PUT", "/zones/example/records/www", read, 403),
+        ("POST", "/cache/flush", read, 403),
+        ("GET", "/zones//records", admin, 400),
+        ("GET", "/zones/x/records-extra", admin, 404),
+        ("DELETE", "/zones/x/records/name?type=bad", admin, 400),
+        ("GET", "/query?name=x&type=65536", admin, 400),
+    ] {
+        let request = HttpRequest {
+            method: method.into(),
+            target: target.into(),
+            body: b"{".to_vec(),
+            ..HttpRequest::default()
+        };
+        assert!(
+            matches!(route(&request,&auth),Route::Static{status,..} if status==expected),
+            "{method} {target} expected {expected}"
+        );
+    }
 }

@@ -65,13 +65,21 @@ impl Admission {
             return true;
         };
         let elapsed = now.duration_since(bucket.last);
-        let refill = (elapsed.as_millis() as u64 * u64::from(RATE_PER_SEC) / 1000) as u32;
+        let period = Duration::from_secs(1) / RATE_PER_SEC;
+        let refill = u32::try_from(elapsed.as_nanos() / period.as_nanos()).unwrap_or(u32::MAX);
         bucket.tokens = bucket.tokens.saturating_add(refill).min(RATE_BURST);
-        bucket.last = now;
+        bucket.last = if bucket.tokens == RATE_BURST {
+            now
+        } else {
+            bucket
+                .last
+                .checked_add(period.saturating_mul(refill))
+                .unwrap_or(now)
+        };
         if bucket.tokens == 0 {
             return false;
         }
-        bucket.tokens -= 1;
+        bucket.tokens = bucket.tokens.saturating_sub(1);
         true
     }
 

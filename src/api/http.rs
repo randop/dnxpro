@@ -141,11 +141,24 @@ impl RequestParser {
                 return Err(HttpError::TooLarge);
             }
         }
-        let content_length = headers
-            .iter()
-            .find(|(name, _)| name == "content-length")
-            .and_then(|(_, value)| value.parse::<usize>().ok())
-            .unwrap_or(0);
+        let mut length = None;
+        for (key, value) in &headers {
+            if key == "content-length"
+                && length.is_none()
+                && !value.is_empty()
+                && value.bytes().all(|b| b.is_ascii_digit())
+            {
+                length = value.parse::<usize>().ok();
+                if length.is_some() {
+                    continue;
+                }
+            }
+            if key == "transfer-encoding" || key == "content-length" {
+                self.buf.clear();
+                return Err(HttpError::Bad { offset: 0 });
+            }
+        }
+        let content_length = length.unwrap_or(0);
         if content_length > MAX_BODY {
             self.buf.clear();
             return Err(HttpError::TooLarge);
@@ -255,4 +268,22 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+#[test]
+fn rejects_ambiguous_framing_and_clears_input() {
+    let mut parser = RequestParser::default();
+    for header in [
+        "Content-Length:",
+        "Content-Length: +2",
+        "Content-Length: 0\r\nContent-Length: 0",
+        "Transfer-Encoding: chunked",
+    ] {
+        let input = format!("POST / HTTP/1.1\r\n{header}\r\n\r\n");
+        assert!(
+            matches!(parser.feed(input.as_bytes()), Err(HttpError::Bad { .. })),
+            "{header}"
+        );
+        assert!(parser.buf.is_empty(), "bad framing left bytes");
+    }
 }

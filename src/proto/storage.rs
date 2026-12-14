@@ -37,8 +37,7 @@ pub trait StorageMessage: Message {
     /// Serializes into `buf` (protobuf wire format).
     ///
     /// # Errors
-    /// Returns a [`DecodeError`] when the encoded size overflows the
-    /// protobuf limit.
+    /// Returns [`DecodeError::MessageTooLarge`] above [`MAX_VALUE`].
     fn encode(&self, buf: &mut Vec<u8>) -> Result<(), DecodeError>;
 
     /// Deserializes from `data`.
@@ -52,11 +51,10 @@ pub trait StorageMessage: Message {
 
 impl<T: Message> StorageMessage for T {
     fn encode(&self, buf: &mut Vec<u8>) -> Result<(), DecodeError> {
-        let bytes = Message::encode_to_vec(self);
-        if bytes.len() > MAX_VALUE {
+        if Message::encoded_len(self) as usize > MAX_VALUE {
             return Err(DecodeError::MessageTooLarge);
         }
-        buf.extend_from_slice(&bytes);
+        buf.extend_from_slice(&Message::encode_to_vec(self));
         Ok(())
     }
 

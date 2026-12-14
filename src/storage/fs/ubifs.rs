@@ -35,30 +35,10 @@ pub enum FsVerdict {
 /// Checks the store path with `statfs` (startup-time syscall, plan 3.3).
 #[must_use]
 pub fn check(path: &std::path::Path) -> FsVerdict {
-    let cpath = path_to_c(path);
-    let mut stat: libc::statvfs = unsafe { core::mem::zeroed() };
-    let ret = unsafe {
-        // SAFETY: `statvfs` writes into the caller-owned struct for the
-        // given NUL-terminated path.
-        libc::statvfs(cpath.as_ptr() as *const core::ffi::c_char, &mut stat)
+    let (free, f_type) = match crate::io::sys::filesystem(path) {
+        Ok(info) => info,
+        Err(e) => return FsVerdict::Unknown(e),
     };
-    if ret != 0 {
-        return FsVerdict::Unknown(format!(
-            "statvfs errno {}",
-            std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-        ));
-    }
-    let free = u64::from(stat.f_bavail) * u64::from(stat.f_frsize);
-    // statvfs does not expose f_type; use statfs for the magic.
-    let mut sfs: libc::statfs = unsafe { core::mem::zeroed() };
-    let ret2 = unsafe {
-        // SAFETY: `statfs` writes into the caller-owned struct.
-        libc::statfs(cpath.as_ptr() as *const core::ffi::c_char, &mut sfs)
-    };
-    if ret2 != 0 {
-        return FsVerdict::Unknown("statfs failed".into());
-    }
-    let f_type = sfs.f_type as u64;
     if f_type == UBIFS_SUPER_MAGIC {
         FsVerdict::Ubifs { free }
     } else {
@@ -98,12 +78,6 @@ fn why_detail(verdict: &FsVerdict) -> String {
         FsVerdict::Unknown(why) => why.clone(),
         other => format!("{other:?}"),
     }
-}
-
-fn path_to_c(path: &std::path::Path) -> Vec<u8> {
-    let mut out: Vec<u8> = path.as_os_str().as_encoded_bytes().to_vec();
-    out.push(0);
-    out
 }
 
 #[cfg(test)]

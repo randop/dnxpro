@@ -50,3 +50,7 @@ pub mod api;
 /// Crate version as declared in `Cargo.toml`, reported over the control
 /// protocol and REST status endpoints.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+#[cfg(any(feature = "server", feature = "api"))]
+#[path = "core/config/toml.rs"]
+pub mod settings;

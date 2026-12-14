@@ -15,10 +15,10 @@ build = "build.rs"
 # Features are additive and bare-named; none removes or changes a public item.
 
 [features]
-default = ["server", "tool", "api"]
+default = []
 server = ["dep:coordinode-lsm-tree", "dep:buffa"]  # core + storage + io: the dnxpro DNS server
 tool = ["dep:buffa"]                               # dnxtool CLI + control client
-api = ["dep:buffa", "dep:httparse"]                # dnxapi HTTP REST core + control client
+api = ["dep:buffa", "dep:httparse", "dep:sha2", "dep:subtle"]                # dnxapi HTTP REST core + control client
 api-json = ["api"]                                 # JSON codec at the HTTP edge only
 metrics = []                                       # extra counters, test builds first
 test-util = ["dep:buffa"]                          # io::mock + storage::MemStorage for host tests (io::uds needs buffa via proto)
@@ -40,6 +40,10 @@ path = "src/bin/dnxapi.rs"
 required-features = ["api"]
 
 [dependencies]
+# API-only portable Rust (MIT/Apache-2.0): fixed-size bearer digests and
+# constant-time comparisons without an external crypto library on ARM32.
+sha2 = { version = "0.10", default-features = false, optional = true }
+subtle = { version = "2", default-features = false, optional = true }
 # libc: raw syscalls for the io layer (socket/bind/listen/setsockopt at setup
 # time, io_uring setup/enter/register, mmap, signalfd, eventfd, getrandom).
 # No async runtime, no mio, no tokio.

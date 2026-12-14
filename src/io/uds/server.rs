@@ -7,7 +7,6 @@
 //! authorization. Idle and per-request deadlines are enforced with reactor
 //! timeouts. All steady-state I/O is through the ring.
 
-use crate::io::net::sockopt::SockStorage;
 use crate::io::net::TcpRecvPost;
 use crate::io::net::TcpSendPost;
 use crate::io::reactor::{Handler, HandlerId, Reactor, SlotId};
@@ -50,6 +49,7 @@ const TAG_ACCEPT: u8 = 10;
 const TAG_RECV: u8 = 11;
 const TAG_SEND: u8 = 12;
 const TAG_IDLE: u8 = 13;
+const TAG_RETRY: u8 = 14;
 
 /// One accepted control connection.
 struct Conn {
@@ -63,14 +63,13 @@ struct Conn {
     idle_slot: Option<SlotId>,
     pending: Option<Vec<u8>>,
     writing: bool,
+    closing: bool,
 }
 
 /// The control socket server.
 pub struct CtlServer<D: ControlDispatch + 'static> {
     fd: i32,
     owner: HandlerId,
-    accept_from: Box<SockStorage>,
-    accept_len: Box<u32>,
     conns: Vec<Option<Conn>>,
     dispatch: D,
     path: PathBuf,
@@ -86,44 +85,10 @@ impl<D: ControlDispatch + 'static> CtlServer<D> {
             let _ = std::fs::create_dir_all(parent);
         }
         let _ = std::fs::remove_file(path);
-        let fd = crate::io::sys::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
-            .map_err(|errno| IoError::Syscall("socket(af_unix)", errno))?;
-        let mut addr: libc::sockaddr_un = unsafe { core::mem::zeroed() };
-        addr.sun_family = libc::AF_UNIX as u16;
-        let addr_bytes = path.as_os_str().as_encoded_bytes();
-        if addr_bytes.len() >= addr.sun_path.len() {
-            let _ = crate::io::sys::close(fd);
-            return Err(IoError::Syscall("socket(af_unix)", libc::ENAMETOOLONG));
-        }
-        let path_bytes: &[libc::c_char] = unsafe {
-            // SAFETY: same bytes, viewed as c_char for the libc struct.
-            core::mem::transmute::<&[u8], &[libc::c_char]>(addr_bytes)
-        };
-        addr.sun_path[..addr_bytes.len()].copy_from_slice(path_bytes);
-        let len = core::mem::size_of::<libc::sockaddr_un>() as u32;
-        crate::io::sys::bind(
-            fd,
-            &addr as *const libc::sockaddr_un as *const libc::sockaddr,
-            len,
-        )
-        .map_err(|errno| {
-            let _ = crate::io::sys::close(fd);
-            IoError::Syscall("bind(ctl)", errno)
-        })?;
-        crate::io::sys::listen(fd, MAX_CONNECTIONS as i32).map_err(|errno| {
-            let _ = crate::io::sys::close(fd);
-            IoError::Syscall("listen(ctl)", errno)
-        })?;
-        // Mode 0660: dnxpro owner, dnxadmin group (plan section 7.5).
-        crate::io::sys::fchmod(fd, 0o660).map_err(|errno| {
-            let _ = crate::io::sys::close(fd);
-            IoError::Syscall("fchmod(ctl)", errno)
-        })?;
+        let fd = crate::io::sys::control_listener(path, MAX_CONNECTIONS as i32)?;
         Ok(CtlServer {
             fd,
             owner: 0,
-            accept_from: Box::new(SockStorage::new()),
-            accept_len: Box::new(core::mem::size_of::<libc::sockaddr_storage>() as u32),
             conns: (0..MAX_CONNECTIONS).map(|_| None).collect(),
             dispatch,
             path: path.to_path_buf(),
@@ -151,14 +116,7 @@ impl<D: ControlDispatch + 'static> CtlServer<D> {
     /// # Errors
     /// Returns the submit error.
     fn arm_accept(&mut self, rt: &mut Reactor) -> Result<(), IoError> {
-        // SAFETY: the accept sockaddr/length are boxed and stay valid until
-        // the CQE is reaped.
-        let sqe = crate::io::op::Sqe::accept(
-            self.fd,
-            self.accept_from.as_mut_sockaddr() as *mut libc::sockaddr_storage,
-            (&mut *self.accept_len) as *mut u32,
-            0,
-        );
+        let sqe = crate::io::Sqe::accept(self.fd, std::ptr::null_mut(), std::ptr::null_mut(), 0);
         rt.submit(sqe, TAG_ACCEPT, self.owner).map(|_| ())
     }
 
@@ -202,11 +160,23 @@ impl<D: ControlDispatch + 'static> CtlServer<D> {
     }
 
     fn close_conn(&mut self, rt: &mut Reactor, idx: usize) {
-        if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.take()) {
-            if let Some(slot) = conn.idle_slot {
+        let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) else {
+            return;
+        };
+        if !conn.closing {
+            conn.closing = true;
+            for slot in [conn.idle_slot.take(), conn.recv_slot, conn.send_slot]
+                .into_iter()
+                .flatten()
+            {
                 let _ = rt.cancel(slot);
             }
+        }
+        if conn.recv_slot.is_none() && conn.send_slot.is_none() {
             let _ = rt.close_fd(conn.fd);
+            if let Some(entry) = self.conns.get_mut(idx) {
+                *entry = None;
+            }
         }
     }
 
@@ -225,7 +195,7 @@ impl<D: ControlDispatch + 'static> CtlServer<D> {
         let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) else {
             return;
         };
-        if conn.writing {
+        if conn.closing || conn.writing {
             return;
         }
         let Some(reply) = conn.pending.take() else {
@@ -251,7 +221,8 @@ impl<D: ControlDispatch + 'static> Handler for CtlServer<D> {
                 self.on_accept(rt, res);
             }
             TAG_RECV => self.on_recv(rt, slot, res),
-            TAG_SEND => self.on_send(rt, slot),
+            TAG_SEND => self.on_send(rt, slot, res),
+            TAG_RETRY => self.on_accept(rt, -libc::EAGAIN),
             TAG_IDLE => self.on_idle(rt, slot),
             _ => {
                 let _ = slot;
@@ -282,11 +253,17 @@ impl<D: ControlDispatch + 'static> CtlServer<D> {
                         idle_slot: None,
                         pending: None,
                         writing: false,
+                        closing: false,
                     };
                     if let Ok(sl) = conn.recv.arm(rt, res, 4096, owner, TAG_RECV) {
                         conn.recv_slot = Some(sl);
+                    } else {
+                        let _ = rt.close_fd(res);
+                        return self.on_accept(rt, -libc::EAGAIN);
                     }
-                    self.conns[idx] = Some(conn);
+                    if let Some(entry) = self.conns.get_mut(idx) {
+                        *entry = Some(conn);
+                    }
                     self.rearm_idle(rt, idx);
                 }
                 None => {
@@ -297,6 +274,11 @@ impl<D: ControlDispatch + 'static> CtlServer<D> {
         }
         if let Err(e) = self.arm_accept(rt) {
             ctl_log("re-arm accept failed", &e);
+            if let Err(e) =
+                rt.arm_timeout(std::time::Duration::from_millis(100), TAG_RETRY, self.owner)
+            {
+                ctl_log("accept retry failed", &e);
+            }
         }
     }
 
@@ -309,6 +291,13 @@ impl<D: ControlDispatch + 'static> CtlServer<D> {
         else {
             return;
         };
+        if let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) {
+            conn.recv_slot = None;
+            if conn.closing {
+                self.close_conn(rt, idx);
+                return;
+            }
+        }
         if res <= 0 {
             self.close_conn(rt, idx);
             return;
@@ -320,6 +309,9 @@ impl<D: ControlDispatch + 'static> CtlServer<D> {
             let data = conn.recv.completed(res).to_vec();
             if let Ok(new_slot) = conn.recv.arm(rt, conn.fd, 4096, owner, TAG_RECV) {
                 conn.recv_slot = Some(new_slot);
+            } else {
+                self.close_conn(rt, idx);
+                return;
             }
             data
         };
@@ -360,16 +352,21 @@ impl<D: ControlDispatch + 'static> CtlServer<D> {
         }
     }
 
-    fn on_send(&mut self, rt: &mut Reactor, slot: SlotId) {
+    fn on_send(&mut self, rt: &mut Reactor, slot: SlotId, res: i32) {
         let Some(idx) = self
             .conns
             .iter()
-            .position(|c| c.as_ref().is_some_and(|conn| conn.send_slot == Some(slot)))
+            .position(|c| c.as_ref().is_some_and(|c| c.send_slot == Some(slot)))
         else {
             return;
         };
-        if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) {
+        if let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) {
+            conn.send_slot = None;
             conn.writing = false;
+            if conn.closing || res <= 0 {
+                self.close_conn(rt, idx);
+                return;
+            }
         }
         self.post_response(rt, idx);
     }

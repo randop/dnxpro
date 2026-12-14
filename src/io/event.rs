@@ -10,6 +10,7 @@ use crate::io::op::Sqe;
 use crate::io::reactor::{HandlerId, Reactor};
 use crate::io::sys;
 use crate::io::IoError;
+use std::rc::Rc;
 
 /// The wake-up signal set for the daemon (plan section 7.7).
 pub const SIGNAL_SET: [i32; 4] = [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGUSR1];
@@ -20,10 +21,9 @@ pub const TAG_SIGNAL: u8 = 200;
 pub const TAG_EVENTFD: u8 = 201;
 
 /// An eventfd armed on the reactor as a READ.
-#[derive(Debug)]
 pub struct EventWaiter {
     fd: i32,
-    counter: Box<[u8; 8]>,
+    counter: Rc<[u8; 8]>,
 }
 
 impl EventWaiter {
@@ -35,7 +35,7 @@ impl EventWaiter {
         let fd = sys::eventfd(0).map_err(|errno| IoError::Syscall("eventfd", errno))?;
         Ok(EventWaiter {
             fd,
-            counter: Box::new([0u8; 8]),
+            counter: Rc::new([0u8; 8]),
         })
     }
 
@@ -50,8 +50,15 @@ impl EventWaiter {
     /// # Errors
     /// Returns the submit error.
     pub fn arm(&mut self, rt: &mut Reactor, owner: HandlerId) -> Result<(), IoError> {
-        let sqe = Sqe::read_fixed_size(self.fd, self.counter.as_mut_ptr(), 8);
-        rt.submit(sqe, TAG_EVENTFD, owner).map(|_| ())
+        let sqe = Sqe::read_fixed_size(
+            self.fd,
+            Rc::get_mut(&mut self.counter)
+                .ok_or_else(|| IoError::Ring("read already armed".into()))?
+                .as_mut_ptr(),
+            8,
+        );
+        rt.submit_post(sqe, TAG_EVENTFD, owner, &self.counter)
+            .map(|_| ())
     }
 
     /// The accumulated counter (after a completion; not resettable by the
@@ -59,6 +66,9 @@ impl EventWaiter {
     #[must_use]
     pub fn counter(&self) -> u64 {
         let mut tmp = [0u8; 8];
+        if Rc::strong_count(&self.counter) != 1 {
+            return 0;
+        }
         tmp.copy_from_slice(&self.counter[..]);
         u64::from_le_bytes(tmp)
     }
@@ -73,10 +83,9 @@ impl Drop for EventWaiter {
 }
 
 /// A signalfd armed on the reactor as a READ (128-byte siginfo buffer).
-#[derive(Debug)]
 pub struct SignalWaiter {
     fd: i32,
-    info: Box<[u8; 128]>,
+    info: Rc<[u8; 128]>,
 }
 
 impl SignalWaiter {
@@ -89,7 +98,7 @@ impl SignalWaiter {
             sys::signalfd(&SIGNAL_SET).map_err(|errno| IoError::Syscall("signalfd4", errno))?;
         Ok(SignalWaiter {
             fd,
-            info: Box::new([0u8; 128]),
+            info: Rc::new([0u8; 128]),
         })
     }
 
@@ -104,8 +113,15 @@ impl SignalWaiter {
     /// # Errors
     /// Returns the submit error.
     pub fn arm(&mut self, rt: &mut Reactor, owner: HandlerId) -> Result<(), IoError> {
-        let sqe = Sqe::read_fixed_size(self.fd, self.info.as_mut_ptr(), 128);
-        rt.submit(sqe, TAG_SIGNAL, owner).map(|_| ())
+        let sqe = Sqe::read_fixed_size(
+            self.fd,
+            Rc::get_mut(&mut self.info)
+                .ok_or_else(|| IoError::Ring("read already armed".into()))?
+                .as_mut_ptr(),
+            128,
+        );
+        rt.submit_post(sqe, TAG_SIGNAL, owner, &self.info)
+            .map(|_| ())
     }
 
     /// The signalled number from the last completion (siginfo byte offset 0
@@ -113,6 +129,9 @@ impl SignalWaiter {
     #[must_use]
     pub fn signo(&self) -> i32 {
         let mut tmp = [0u8; 4];
+        if Rc::strong_count(&self.info) != 1 {
+            return 0;
+        }
         tmp.copy_from_slice(&self.info[0..4]);
         i32::from_le_bytes(tmp)
     }
@@ -123,3 +142,7 @@ impl Drop for SignalWaiter {
         let _ = sys::close(self.fd);
     }
 }
+
+opaque_post_debug!(SignalWaiter);
+
+opaque_post_debug!(EventWaiter);

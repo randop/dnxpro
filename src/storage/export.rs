@@ -10,6 +10,7 @@
 
 use crate::proto::storage::{RrsetValue, StorageMessage, ZoneMetadata};
 use crate::storage::engine::{Batch, Engine, StorageError};
+use crate::storage::fs::{FileOps, OpenMode};
 use crate::storage::key;
 use std::io::{Read, Write};
 use std::path::Path;
@@ -27,18 +28,23 @@ const TAG_RRSET: u8 = 2;
 ///
 /// # Errors
 /// Returns a storage or I/O error.
-pub fn export(engine: &Engine, path: &Path) -> Result<usize, StorageError> {
-    let mut file = std::fs::File::create(path)
-        .map_err(|e| StorageError::Unusable(format!("create dump {}: {e}", path.display())))?;
+pub fn export(engine: &mut Engine, path: &Path) -> Result<usize, StorageError> {
     let snapshot = engine.snapshot()?;
+    with_file(engine.io(), path, OpenMode::WriteTrunc, |file| {
+        write_snapshot(file, &snapshot)
+    })
+}
+fn write_snapshot(
+    file: &mut Dump<'_>,
+    snapshot: &crate::storage::Snapshot,
+) -> Result<usize, StorageError> {
     let mut count = 0usize;
-    let mut header = Vec::with_capacity(8);
-    header.extend_from_slice(&DUMP_MAGIC.to_be_bytes());
-    write_frame(&mut file, &header)?;
+    file.write_all(&DUMP_MAGIC.to_be_bytes())
+        .map_err(|e| StorageError::Unusable(e.to_string()))?;
     for zone in &snapshot.zones {
         let mut record = Vec::with_capacity(64);
         zone.encode(&mut record)?;
-        write_tagged(&mut file, TAG_ZONE, &record)?;
+        write_tagged(file, TAG_ZONE, &record)?;
         count += 1;
     }
     for (name, rtype, class, value) in &snapshot.rrsets {
@@ -55,11 +61,10 @@ pub fn export(engine: &Engine, path: &Path) -> Result<usize, StorageError> {
         record.extend_from_slice(&rtype.to_be_bytes());
         record.extend_from_slice(&class.to_be_bytes());
         record.extend_from_slice(&value_buf);
-        write_tagged(&mut file, TAG_RRSET, &record)?;
+        write_tagged(file, TAG_RRSET, &record)?;
         count += 1;
     }
-    file.sync_all()
-        .map_err(|e| StorageError::Unusable(format!("fsync dump: {e}")))?;
+    file.io.fsync(file.fd)?;
     Ok(count)
 }
 
@@ -67,21 +72,22 @@ pub fn export(engine: &Engine, path: &Path) -> Result<usize, StorageError> {
 ///
 /// # Errors
 /// Returns a storage or I/O error on malformed dumps.
-pub fn import(path: &Path) -> Result<Batch, StorageError> {
-    let mut file = std::fs::File::open(path)
-        .map_err(|e| StorageError::Unusable(format!("open dump {}: {e}", path.display())))?;
-    let mut header = [0u8; 8];
+pub fn import(io: &mut dyn FileOps, path: &Path) -> Result<Batch, StorageError> {
+    with_file(io, path, OpenMode::Read, read_dump)
+}
+fn read_dump(file: &mut Dump<'_>) -> Result<Batch, StorageError> {
+    let mut header = [0; 4];
     file.read_exact(&mut header)
         .map_err(|e| StorageError::Unusable(format!("read dump header: {e}")))?;
     let magic = u32::from_be_bytes([header[0], header[1], header[2], header[3]]);
     if magic != DUMP_MAGIC {
         return Err(StorageError::Corrupt("dump magic".into()));
     }
-    let _ = &header[4..];
+
     let mut batch = Batch::new();
     let mut payload = Vec::new();
     loop {
-        let tag = match read_tagged(&mut file, &mut payload)? {
+        let tag = match read_tagged(file, &mut payload)? {
             Some(tag) => tag,
             None => break,
         };
@@ -124,15 +130,48 @@ fn parse_rrset_record(data: &[u8]) -> Result<(String, u16, u16, RrsetValue), Sto
     Ok((name, rtype, class, value))
 }
 
-fn write_frame(file: &mut std::fs::File, data: &[u8]) -> Result<(), StorageError> {
-    let mut frame = Vec::with_capacity(data.len() + 4);
-    frame.extend_from_slice(&(data.len() as u32).to_be_bytes());
-    frame.extend_from_slice(data);
-    file.write_all(&frame)
-        .map_err(|e| StorageError::Unusable(format!("write dump frame: {e}")))
+struct Dump<'a> {
+    io: &'a mut dyn FileOps,
+    fd: i32,
+    offset: u64,
 }
-
-fn write_tagged(file: &mut std::fs::File, tag: u8, payload: &[u8]) -> Result<(), StorageError> {
+fn with_file<T>(
+    io: &mut dyn FileOps,
+    path: &Path,
+    mode: OpenMode,
+    run: impl FnOnce(&mut Dump<'_>) -> Result<T, StorageError>,
+) -> Result<T, StorageError> {
+    let fd = io.open(path, mode)?;
+    let result = run(&mut Dump { io, fd, offset: 0 });
+    let close = io.close(fd);
+    let out = result?;
+    close?;
+    Ok(out)
+}
+impl Read for Dump<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self
+            .io
+            .read_at(self.fd, buf, self.offset)
+            .map_err(std::io::Error::other)?;
+        self.offset = self.offset.saturating_add(n as u64);
+        Ok(n)
+    }
+}
+impl Write for Dump<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let n = self
+            .io
+            .write_at(self.fd, buf, self.offset)
+            .map_err(std::io::Error::other)?;
+        self.offset = self.offset.saturating_add(n as u64);
+        Ok(n)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+fn write_tagged(file: &mut Dump<'_>, tag: u8, payload: &[u8]) -> Result<(), StorageError> {
     let mut frame = Vec::with_capacity(payload.len() + 5);
     frame.push(tag);
     frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
@@ -141,16 +180,18 @@ fn write_tagged(file: &mut std::fs::File, tag: u8, payload: &[u8]) -> Result<(),
         .map_err(|e| StorageError::Unusable(format!("write dump record: {e}")))
 }
 
-fn read_tagged(
-    file: &mut std::fs::File,
-    payload: &mut Vec<u8>,
-) -> Result<Option<u8>, StorageError> {
+fn read_tagged(file: &mut Dump<'_>, payload: &mut Vec<u8>) -> Result<Option<u8>, StorageError> {
     let mut tag = [0u8; 5];
-    match file.read_exact(&mut tag) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(e) => return Err(StorageError::Unusable(format!("read dump record: {e}"))),
+    let (first, rest) = tag.split_at_mut(1);
+    if file
+        .read(first)
+        .map_err(|e| StorageError::Unusable(e.to_string()))?
+        == 0
+    {
+        return Ok(None);
     }
+    file.read_exact(rest)
+        .map_err(|_| StorageError::Corrupt("truncated dump record header".into()))?;
     let len = u32::from_be_bytes([tag[1], tag[2], tag[3], tag[4]]) as usize;
     if len > DUMP_VALUE_CAP {
         return Err(StorageError::TooLarge {
@@ -166,4 +207,49 @@ fn read_tagged(
         .map_err(|e| StorageError::Unusable(format!("read dump body: {e}")))?;
     payload.extend_from_slice(&rest);
     Ok(Some(tag[0]))
+}
+
+#[cfg(all(test, feature = "host-fs"))]
+#[test]
+fn dump_round_trip() {
+    let dir = std::env::temp_dir().join(format!("dnx-dump-{}", std::process::id()));
+    std::fs::create_dir(&dir).expect("create test directory");
+    let path = dir.join("records");
+    let mut engine = Engine::open(
+        &dir.join("store"),
+        Box::new(crate::storage::fs::HostFs::default()),
+        1,
+    )
+    .expect("open");
+    let mut edits = Batch::new();
+    crate::storage::repo::rrset::put(
+        &mut edits,
+        "a.test",
+        1,
+        1,
+        &RrsetValue {
+            canonical_rdata: vec![vec![1, 2, 3, 4]],
+            ..RrsetValue::default()
+        },
+    )
+    .expect("record");
+    engine.commit(&edits).expect("commit at exact cap");
+    let snapshot = engine.snapshot().expect("read at exact cap");
+    assert_eq!(export(&mut engine, &path).expect("export"), 1);
+    let batch = import(engine.io(), &path).expect("import");
+    with_file(engine.io(), &path, OpenMode::WriteTrunc, |file| {
+        file.write_all(&DUMP_MAGIC.to_be_bytes()).expect("magic");
+        file.write_all(&[TAG_RRSET]).expect("partial tag");
+        Ok(())
+    })
+    .expect("truncate");
+    assert!(matches!(
+        import(engine.io(), &path),
+        Err(StorageError::Corrupt(_))
+    ));
+    drop(engine);
+    std::fs::remove_dir_all(dir).expect("remove test directory");
+    let mut mem = crate::storage::mem::MemStorage::new();
+    mem.commit(&batch).expect("commit");
+    assert_eq!(mem.snapshot().expect("snapshot").rrsets, snapshot.rrsets);
 }

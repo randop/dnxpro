@@ -40,9 +40,9 @@ impl UpstreamState {
 
     /// Whether the upstream is currently usable.
     #[must_use]
-    pub fn healthy(&self) -> bool {
+    pub fn healthy(&self, now: Instant) -> bool {
         match self.demoted_until {
-            Some(until) => Instant::now() >= until,
+            Some(until) => now >= until,
             None => true,
         }
     }
@@ -54,11 +54,11 @@ impl UpstreamState {
     }
 
     /// Records one failure (timeout or SERVFAIL); may demote.
-    pub fn record_failure(&mut self) {
+    pub fn record_failure(&mut self, now: Instant) {
         self.failures = self.failures.saturating_add(1);
         self.total_failures = self.total_failures.saturating_add(1);
         if self.failures >= DEMOTE_AFTER {
-            self.demoted_until = Some(Instant::now() + COOLDOWN);
+            self.demoted_until = Some(now + COOLDOWN);
             // Reset the streak so the cooldown, not the streak, gates the
             // next attempt.
             self.failures = 0;
@@ -67,10 +67,10 @@ impl UpstreamState {
 
     /// Health snapshot for the control protocol.
     #[must_use]
-    pub fn health(&self) -> UpstreamHealth {
+    pub fn health(&self, now: Instant) -> UpstreamHealth {
         UpstreamHealth {
             addr: self.addr,
-            healthy: self.healthy(),
+            healthy: self.healthy(now),
             failures: self.failures,
             successes: self.successes,
             total_failures: self.total_failures,
@@ -133,7 +133,8 @@ impl UpstreamTable {
     /// Health predicate for the routing decision.
     #[must_use]
     pub fn is_healthy(&self, addr: &SocketAddr) -> bool {
-        self.find(addr).is_some_and(|u| u.healthy())
+        self.find(addr)
+            .is_some_and(|u| u.healthy(crate::io::timer::now()))
     }
 
     /// Immutable lookup.
@@ -148,10 +149,11 @@ impl UpstreamTable {
     /// All tracked addresses with health.
     #[must_use]
     pub fn health_all(&self) -> Vec<UpstreamHealth> {
-        let mut out: Vec<UpstreamHealth> = self.globals.iter().map(|u| u.health()).collect();
+        let now = crate::io::timer::now();
+        let mut out: Vec<UpstreamHealth> = self.globals.iter().map(|u| u.health(now)).collect();
         for (suffix, states) in &self.domains {
             for state in states {
-                let mut health = state.health();
+                let mut health = state.health(now);
                 health.addr_port_label = Some(suffix.clone());
                 out.push(health);
             }
@@ -161,27 +163,25 @@ impl UpstreamTable {
 
     /// Records a success for the address.
     pub fn record_success(&mut self, addr: &SocketAddr) {
-        if let Some(upstream) = self.find_mut(addr) {
+        for upstream in self.matching(addr) {
             upstream.record_success();
         }
     }
 
     /// Records a failure for the address.
     pub fn record_failure(&mut self, addr: &SocketAddr) {
-        if let Some(upstream) = self.find_mut(addr) {
-            upstream.record_failure();
+        let now = crate::io::timer::now();
+        for upstream in self.matching(addr) {
+            upstream.record_failure(now);
         }
     }
 
-    fn find_mut(&mut self, addr: &SocketAddr) -> Option<&mut UpstreamState> {
+    fn matching(&mut self, addr: &SocketAddr) -> impl Iterator<Item = &mut UpstreamState> {
+        let addr = *addr;
         self.globals
             .iter_mut()
-            .find(|u| &u.addr == addr)
-            .or_else(|| {
-                self.domains
-                    .iter_mut()
-                    .find_map(|(_, states)| states.iter_mut().find(|u| &u.addr == addr))
-            })
+            .chain(self.domains.iter_mut().flat_map(|(_, states)| states))
+            .filter(move |u| u.addr == addr)
     }
 }
 
@@ -201,11 +201,17 @@ mod tests {
     #[test]
     fn three_failures_demote_then_cooldown_clears() {
         let mut upstream = UpstreamState::new("127.0.0.1:5353".parse().expect("addr"));
-        assert!(upstream.healthy(), "fresh upstream healthy");
+        assert!(
+            upstream.healthy(crate::io::timer::now()),
+            "fresh upstream healthy"
+        );
         for _ in 0..3 {
-            upstream.record_failure();
+            upstream.record_failure(crate::io::timer::now());
         }
-        assert!(!upstream.healthy(), "demoted after three failures");
+        assert!(
+            !upstream.healthy(crate::io::timer::now()),
+            "demoted after three failures"
+        );
         // Simulate cooldown passage by monkey-reading the timer is not
         // possible; instead check the invariant textually: failures reset
         // so only the cooldown gates.
@@ -215,11 +221,14 @@ mod tests {
     #[test]
     fn success_resets_the_streak() {
         let mut upstream = UpstreamState::new("127.0.0.1:5353".parse().expect("addr"));
-        upstream.record_failure();
-        upstream.record_failure();
+        upstream.record_failure(crate::io::timer::now());
+        upstream.record_failure(crate::io::timer::now());
         upstream.record_success();
-        upstream.record_failure();
-        assert!(upstream.healthy(), "two scattered failures do not demote");
+        upstream.record_failure(crate::io::timer::now());
+        assert!(
+            upstream.healthy(crate::io::timer::now()),
+            "two scattered failures do not demote"
+        );
     }
 }
 

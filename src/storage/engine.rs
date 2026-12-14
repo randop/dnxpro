@@ -242,7 +242,11 @@ impl Engine {
             let (key, value) = item
                 .into_inner()
                 .map_err(|e| StorageError::Engine(e.to_string()))?;
-            count += 1;
+            let kind = key::decode(&key)?;
+            if matches!(kind, key::KeyKind::Meta | key::KeyKind::Reserved { .. }) {
+                continue;
+            }
+            count = count.saturating_add(1);
             if count > self.record_cap {
                 return Err(StorageError::TooLarge {
                     what: "snapshot record count",
@@ -250,7 +254,7 @@ impl Engine {
                     cap: self.record_cap,
                 });
             }
-            match key::decode(&key)? {
+            match kind {
                 key::KeyKind::Rrset { name, rtype, class } => {
                     out.rrsets
                         .push((name, rtype, class, RrsetValue::decode(&value)?));
@@ -277,25 +281,12 @@ impl Engine {
     ///
     /// # Errors
     /// Returns a storage error when a bound is exceeded or the flush
-    /// fails. A failed flush leaves the batch un-published to readers is
-    /// not possible with a memtable write that already happened; the engine
-    /// keeps the entries in the memtable and the next flush persists them,
-    /// which is why the generation bump rides in the same batch (§9.6).
+    /// fails. Once applied the batch and generation remain in memory even
+    /// on error, and a later flush can make them durable.
     pub fn commit(&mut self, batch: &Batch) -> Result<u64, StorageError> {
-        if batch.encoded_size() > 256 * 1024 {
-            return Err(StorageError::TooLarge {
-                what: "commit batch",
-                size: batch.encoded_size(),
-                cap: 256 * 1024,
-            });
-        }
-        if self.records() + batch.net_growth() > self.record_cap {
-            return Err(StorageError::TooLarge {
-                what: "live record count",
-                size: self.records() + batch.net_growth(),
-                cap: self.record_cap,
-            });
-        }
+        batch.validate_bounds(self.records(), self.record_cap, |key| {
+            self.get(key).map(|v| v.is_some())
+        })?;
         let next_gen = self.metadata.generation.saturating_add(1);
         let mut engine_batch = WriteBatch::new();
         for op in &batch.ops {
@@ -321,6 +312,7 @@ impl Engine {
         self.tree
             .apply_batch(engine_batch, seqno)
             .map_err(|e| StorageError::Engine(e.to_string()))?;
+        self.metadata = metadata;
         // Atomic batch visibility: publish only after apply_batch returned.
         self.visible.fetch_max(seqno + 1);
         // Synchronously flush to an SST and fsync (FlushDurability::Synced
@@ -331,7 +323,6 @@ impl Engine {
         self.bytes_flushed = self
             .bytes_flushed
             .saturating_add(batch.encoded_size() as u64);
-        self.metadata = metadata;
         self.commits = self.commits.saturating_add(1);
         Ok(next_gen)
     }
@@ -467,11 +458,60 @@ impl Batch {
         &self.ops
     }
 
-    /// Net growth in live rows (puts minus deletes; a put over an existing
-    /// key is net-zero, which this over-counts conservatively).
-    #[must_use]
-    pub fn net_growth(&self) -> usize {
-        self.ops.len()
+    pub(crate) fn validate_bounds(
+        &self,
+        records: usize,
+        cap: usize,
+        exists: impl Fn(&[u8]) -> Result<bool, StorageError>,
+    ) -> Result<(), StorageError> {
+        let size = self.encoded_size();
+        if size > 256 * 1024 {
+            return Err(StorageError::TooLarge {
+                what: "commit batch",
+                size,
+                cap: 256 * 1024,
+            });
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut growth = 0usize;
+        let mut zones = 0usize;
+        let mut deleted = 0usize;
+        for op in self.ops.iter().rev() {
+            let (key, put) = match op {
+                BatchOp::Put { key, .. } => (key, true),
+                BatchOp::Delete { key } => (key, false),
+            };
+            if !seen.insert(key) {
+                continue;
+            }
+            let kind = key::decode(key)?;
+            if matches!(kind, key::KeyKind::Reserved { .. } | key::KeyKind::Meta) {
+                continue;
+            }
+            match (put, exists(key)?) {
+                (true, false) if matches!(kind, key::KeyKind::Zone { .. }) => {
+                    zones = zones.saturating_add(1)
+                }
+                (true, false) => growth = growth.saturating_add(1),
+                (false, true) => deleted = deleted.saturating_add(1),
+                _ => {}
+            }
+        }
+        let size = records
+            .saturating_sub(deleted)
+            .saturating_add(growth)
+            .saturating_add(zones);
+        if size > cap {
+            return Err(StorageError::TooLarge {
+                what: "live record count",
+                size,
+                cap,
+            });
+        }
+        Ok(())
+    }
+    pub(crate) fn append(&mut self, other: Self) {
+        self.ops.extend(other.ops);
     }
 }
 

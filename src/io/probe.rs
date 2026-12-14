@@ -74,7 +74,11 @@ impl ProbeReport {
     /// still served by the Tier A path.
     #[must_use]
     pub fn tier(&self) -> &'static str {
-        "A"
+        if self.missing_tier_a().is_empty() {
+            "A"
+        } else {
+            "B"
+        }
     }
 }
 
@@ -86,43 +90,48 @@ impl ProbeReport {
 pub fn probe() -> Result<ProbeReport, IoError> {
     let mut ring = Ring::new(8, Some(16))?;
     let features = ring.features();
-    if let Some(report) = probe_by_register(&mut ring) {
+    if let Some(report) = probe_by_register(&mut ring)? {
         return Ok(report);
     }
     Ok(probe_functional(&mut ring, features))
 }
 
 /// REGISTER_PROBE path; returns `None` when the register syscall refuses.
-fn probe_by_register(ring: &mut Ring) -> Option<ProbeReport> {
+fn probe_by_register(ring: &mut Ring) -> Result<Option<ProbeReport>, IoError> {
     // io_uring_probe: last_op, ops_len, resv(u16), resv2([u32;3]), ops[]
     // io_uring_probe_op: op(u8), resv(u8), flags(u16), resv2(u32) = 8 bytes.
     const LAST_OP_GUESS: usize = 48;
-    let mut buf = [0u8; 32 + LAST_OP_GUESS * 8];
+    let mut buf = [0u8; 16 + LAST_OP_GUESS * 8];
     let ret = sys::io_uring_register(
         ring.fd(),
         sys::register_op::PROBE,
         buf.as_mut_ptr().cast::<core::ffi::c_void>(),
-        buf.len() as u32,
+        48,
     );
     if ret.is_err() {
-        return None;
+        return Ok(None);
     }
-    let last_op = buf[0] as usize;
-    let ops_len = buf[1] as usize;
+    let invalid = || IoError::Ring("invalid REGISTER_PROBE record".into());
+    let byte = |offset: usize| buf.get(offset).copied().ok_or_else(invalid);
+    let ops_len = usize::from(byte(1)?);
     let mut supported = vec![false; 256];
-    let base = 32usize;
-    for i in 0..ops_len.min(LAST_OP_GUESS) {
-        let rec = base + i * 8;
-        let op = buf[rec];
-        let flags = u16::from_ne_bytes([buf[rec + 2], buf[rec + 3]]);
-        supported[op as usize] = flags & 1 == 1;
+    for i in 0..ops_len {
+        let rec = i
+            .checked_mul(8)
+            .and_then(|n| n.checked_add(16))
+            .ok_or_else(invalid)?;
+        let op = byte(rec)?;
+        let flags = u16::from_ne_bytes([
+            byte(rec.checked_add(2).ok_or_else(invalid)?)?,
+            byte(rec.checked_add(3).ok_or_else(invalid)?)?,
+        ]);
+        *supported.get_mut(usize::from(op)).ok_or_else(invalid)? = flags & 1 != 0;
     }
-    let _ = last_op;
-    Some(ProbeReport {
+    Ok(Some(ProbeReport {
         supported,
         method: ProbeMethod::Register,
         features: ring.features(),
-    })
+    }))
 }
 
 /// Functional fallback: submit each op and inspect the completion.
@@ -130,7 +139,9 @@ fn probe_functional(ring: &mut Ring, features: u32) -> ProbeReport {
     let mut supported = vec![false; 256];
     // NOP, TIMEOUT: complete immediately on a scratch ring.
     supported[opcode::NOP as usize] = submit_expects_other_than(ring, op_nop());
-    supported[opcode::TIMEOUT as usize] = submit_expects_other_than(ring, op_timeout_zero());
+    let ts = sys::KernelTimespec { sec: 0, nsec: 1 };
+    supported[opcode::TIMEOUT as usize] =
+        submit_expects_other_than(ring, crate::io::Sqe::timeout(&ts, 0, false));
     // File ops through a temp file.
     let (file_ops_ok, unlink_path) = probe_file_ops(ring);
     supported[opcode::OPENAT as usize] = file_ops_ok;
@@ -141,6 +152,9 @@ fn probe_functional(ring: &mut Ring, features: u32) -> ProbeReport {
     supported[opcode::STATX as usize] = file_ops_ok;
     if let Some(path) = unlink_path {
         let _ = sys::unlinkat(-100, path.as_path(), 0);
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::remove_dir(dir);
+        }
     }
     // Socket ops on a loopback UDP socket.
     let (recv_ok, send_ok) = probe_udp_ops(ring);
@@ -149,7 +163,7 @@ fn probe_functional(ring: &mut Ring, features: u32) -> ProbeReport {
     // ACCEPT on a nonblocking loopback listener: -EAGAIN proves the opcode
     // exists.
     supported[opcode::ACCEPT as usize] = probe_accept(ring);
-    // ASYNC_CANCEL on the zero-delay timeout: cancel result proves it.
+    // ASYNC_CANCEL on the one-second timeout: cancel result proves it.
     supported[opcode::ASYNC_CANCEL as usize] = probe_cancel(ring);
     // CONNECT and LINK_TIMEOUT share the 5.5 opcode block with the proven
     // ops; only their existence is assumed (documented in docs/io-uring.md).
@@ -164,11 +178,6 @@ fn probe_functional(ring: &mut Ring, features: u32) -> ProbeReport {
 
 fn op_nop() -> crate::io::Sqe {
     crate::io::op::Sqe::nop()
-}
-
-fn op_timeout_zero() -> crate::io::Sqe {
-    let ts = sys::KernelTimespec { sec: 0, nsec: 1 };
-    crate::io::op::Sqe::timeout(&ts, 0, false)
 }
 
 /// Submits an sqe with a unique marker and returns whether the completion
@@ -188,16 +197,25 @@ fn submit_expects_other_than(ring: &mut Ring, sqe: crate::io::Sqe) -> bool {
 /// OPENAT + WRITE + FSYNC + READ + STATX + CLOSE over a temp file.
 /// Returns (all supported, path to unlink).
 fn probe_file_ops(ring: &mut Ring) -> (bool, Option<std::path::PathBuf>) {
-    let path = std::path::PathBuf::from(format!("/tmp/dnxpro-probe-{}.tmp", std::process::id()));
+    use std::os::unix::fs::DirBuilderExt;
+    let mut random = [0; 16];
+    if sys::getrandom(&mut random).is_err() {
+        return (false, None);
+    }
+    let dir = std::path::PathBuf::from(format!("/tmp/dnxpro-{:032x}", u128::from_ne_bytes(random)));
+    if std::fs::DirBuilder::new().mode(0o700).create(&dir).is_err() {
+        return (false, None);
+    }
+    let path = dir.join("probe");
     let mut cpath = path.as_os_str().as_encoded_bytes().to_vec();
     cpath.push(0);
     let cpath: Box<[u8]> = cpath.into_boxed_slice();
 
-    // openat O_RDWR|O_CREAT|O_TRUNC 0600
+    // openat O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW 0600
     let sqe = crate::io::op::Sqe::openat(
         -100,
         cpath.as_ptr(),
-        (libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC) as u32,
+        (libc::O_RDWR | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC) as u32,
         0o600,
     );
     let fd = match push_and_wait(ring, sqe) {
@@ -220,7 +238,7 @@ fn probe_file_ops(ring: &mut Ring) -> (bool, Option<std::path::PathBuf>) {
     let read_ok = matches!(push_and_wait(ring, sqe), Ok(n) if n >= 0);
 
     // statx on the path
-    let mut statx_buf = [0u8; 144];
+    let mut statx_buf = [0u8; 256];
     let sqe = crate::io::op::Sqe::statx(
         -100,
         cpath.as_ptr(),
@@ -259,10 +277,7 @@ fn probe_udp_ops(ring: &mut Ring) -> (bool, bool) {
         Ok(fd) => fd,
         Err(_) => return (false, false),
     };
-    let mut addr: libc::sockaddr_in = unsafe { core::mem::zeroed() };
-    addr.sin_family = libc::AF_INET as u16;
-    addr.sin_port = 0;
-    addr.sin_addr.s_addr = libc::INADDR_LOOPBACK.to_be();
+    let addr = libc_sockaddr_loopback();
     if sys::bind(
         fd,
         &addr as *const libc::sockaddr_in as *const libc::sockaddr,
@@ -280,8 +295,8 @@ fn probe_udp_ops(ring: &mut Ring) -> (bool, bool) {
         iov_base: pkt.as_mut_ptr().cast(),
         iov_len: pkt.len(),
     };
-    let mut from: libc::sockaddr_storage = unsafe { core::mem::zeroed() };
-    let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
+    let mut from: libc::sockaddr_storage = sys::empty_storage();
+    let mut msg: libc::msghdr = sys::empty_header();
     msg.msg_name = &mut from as *mut libc::sockaddr_storage as *mut libc::c_void;
     msg.msg_namelen = core::mem::size_of::<libc::sockaddr_storage>() as u32;
     msg.msg_iov = &mut iov;
@@ -291,16 +306,10 @@ fn probe_udp_ops(ring: &mut Ring) -> (bool, bool) {
 
     // sendmsg back to our own bound address (getsockname for the port):
     // a small payload proves the opcode.
-    let mut bound: libc::sockaddr_in = unsafe { core::mem::zeroed() };
-    let mut alen: u32 = core::mem::size_of::<libc::sockaddr_in>() as u32;
-    unsafe {
-        // SAFETY: `getsockname` writes into the caller-owned sockaddr within
-        // its stated length, which we pass by reference.
-        libc::getsockname(
-            fd,
-            &mut bound as *mut libc::sockaddr_in as *mut libc::sockaddr,
-            &mut alen as *mut u32 as *mut libc::socklen_t,
-        );
+    let mut bound = libc_sockaddr_loopback();
+    if !sys::bound_ipv4(fd, &mut bound) {
+        let _ = sys::close(fd);
+        return (recv_ok, false);
     }
     let payload = [1u8; 4];
     let mut iov = libc::iovec {
@@ -308,7 +317,7 @@ fn probe_udp_ops(ring: &mut Ring) -> (bool, bool) {
         iov_len: payload.len(),
     };
     let mut to = bound;
-    let mut msg: libc::msghdr = unsafe { core::mem::zeroed() };
+    let mut msg: libc::msghdr = sys::empty_header();
     msg.msg_name = &mut to as *mut libc::sockaddr_in as *mut libc::c_void;
     msg.msg_namelen = core::mem::size_of::<libc::sockaddr_in>() as u32;
     msg.msg_iov = &mut iov;
@@ -340,7 +349,7 @@ fn probe_accept(ring: &mut Ring) -> bool {
         let _ = sys::close(fd);
         return false;
     }
-    let mut from: libc::sockaddr_storage = unsafe { core::mem::zeroed() };
+    let mut from: libc::sockaddr_storage = sys::empty_storage();
     let mut alen: u32 = core::mem::size_of::<libc::sockaddr_storage>() as u32;
     let accept =
         crate::io::op::Sqe::accept(fd, &mut from as *mut libc::sockaddr_storage, &mut alen, 0)
@@ -370,7 +379,7 @@ fn probe_accept(ring: &mut Ring) -> bool {
     ok
 }
 
-/// ASYNC_CANCEL of a 30 s timeout proves the cancel opcode.
+/// ASYNC_CANCEL of a 1 s timeout proves the cancel opcode.
 fn probe_cancel(ring: &mut Ring) -> bool {
     let ts = sys::KernelTimespec { sec: 1, nsec: 0 };
     let timeout = crate::io::op::Sqe::timeout(&ts, 0, false).with_user_data(CANCEL_TARGET);
@@ -381,15 +390,16 @@ fn probe_cancel(ring: &mut Ring) -> bool {
     if ring.push(&cancel).is_err() {
         return false;
     }
-    if ring.submit_wait_one().is_err() {
-        return false;
+    let mut target = false;
+    let mut cancel = false;
+    for _ in 0..2 {
+        match ring.submit_wait_one() {
+            Ok(cqe) if cqe.user_data == CANCEL_TARGET => target = true,
+            Ok(cqe) if cqe.user_data == CANCEL_MARKER => cancel = cqe.res != -libc::EINVAL,
+            _ => {}
+        }
     }
-    // The cancel ack may arrive first or second; either way, wait for the
-    // second completion.
-    match ring.submit_wait_one() {
-        Ok(_) => true,
-        Err(_) => false,
-    }
+    target && cancel
 }
 
 const CANCEL_TARGET: u64 = 0x7a11_a001;
@@ -398,11 +408,14 @@ const ACCEPT_TARGET: u64 = 0x7a11_a003;
 const ACCEPT_CANCEL: u64 = 0x7a11_a004;
 
 fn libc_sockaddr_loopback() -> libc::sockaddr_in {
-    let mut addr: libc::sockaddr_in = unsafe { core::mem::zeroed() };
-    addr.sin_family = libc::AF_INET as u16;
-    addr.sin_port = 0;
-    addr.sin_addr.s_addr = libc::INADDR_LOOPBACK.to_be();
-    addr
+    libc::sockaddr_in {
+        sin_family: libc::AF_INET as u16,
+        sin_port: 0,
+        sin_addr: libc::in_addr {
+            s_addr: libc::INADDR_LOOPBACK.to_be(),
+        },
+        sin_zero: [0; 8],
+    }
 }
 
 /// Marker for user_data-based probe completions.

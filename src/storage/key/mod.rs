@@ -100,14 +100,12 @@ pub fn wire_to_name(wire: &[u8]) -> Result<String, KeyError> {
 /// # Errors
 /// Returns a key error when a label is malformed.
 pub fn name_to_wire(name: &str) -> Result<Vec<u8>, KeyError> {
-    let canonical = name.to_ascii_lowercase();
-    if canonical.len() > MAX_NAME {
-        return Err(KeyError::TooLong {
-            name: canonical.len(),
-        });
+    let canonical = checked_name(name)?;
+    if canonical.is_empty() {
+        return Ok(vec![0]);
     }
-    let mut out = Vec::with_capacity(canonical.len() + 1);
-    for label in canonical.trim_end_matches('.').split('.') {
+    let mut out = Vec::with_capacity(canonical.len() + 2);
+    for label in canonical.split('.') {
         if label.is_empty() || label.len() > 63 {
             return Err(KeyError::BadLabel {
                 label: (*label).to_owned(),
@@ -131,13 +129,21 @@ pub fn meta_key() -> Vec<u8> {
 /// In-class key (`class` = 1) in big-endian bytes.
 const CLASS_IN_BE: [u8; 2] = [0, 1];
 
-fn push_reversed_labels(out: &mut Vec<u8>, name: &str) -> Result<(), KeyError> {
-    let canonical = name.to_ascii_lowercase();
-    if canonical.len() > MAX_NAME {
-        return Err(KeyError::TooLong {
-            name: canonical.len(),
+fn checked_name(name: &str) -> Result<String, KeyError> {
+    let name = name.strip_suffix('.').unwrap_or(name);
+    let len = name.len().saturating_add(2);
+    if len > MAX_NAME {
+        return Err(KeyError::TooLong { name: len });
+    }
+    if !name.is_empty() && name.split('.').any(str::is_empty) {
+        return Err(KeyError::BadLabel {
+            label: String::new(),
         });
     }
+    Ok(name.to_ascii_lowercase())
+}
+fn push_reversed_labels(out: &mut Vec<u8>, name: &str) -> Result<(), KeyError> {
+    let canonical = checked_name(name)?;
     let labels: Vec<&str> = canonical.split('.').filter(|l| !l.is_empty()).collect();
     for label in labels.iter().rev() {
         let len = label.len();

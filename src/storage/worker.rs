@@ -67,7 +67,12 @@ pub enum StorageCompletion {
         /// Snapshot read.
         snapshot: Snapshot,
     },
-    /// The request failed.
+    /// The current commit failed, independently of reload requests.
+    CommitFailed {
+        /// Worker diagnostic.
+        reason: String,
+    },
+    /// Startup or reload failed.
     Failed {
         /// Error text.
         reason: String,
@@ -85,7 +90,14 @@ struct Channels {
 impl Channels {
     fn push_request(&self, request: StorageRequest) -> Result<(), StorageError> {
         let mut guard = self.requests.lock().expect("storage queue lock poisoned");
-        if guard.len() >= REQUEST_CAP {
+        if guard.len() >= REQUEST_CAP
+            || self
+                .completions
+                .lock()
+                .expect("storage queue lock poisoned")
+                .len()
+                >= COMPLETION_CAP - REQUEST_CAP - 1
+        {
             return Err(StorageError::Unusable("storage request queue full".into()));
         }
         guard.push_back(request);
@@ -111,10 +123,6 @@ impl Channels {
             .completions
             .lock()
             .expect("storage queue lock poisoned");
-        if guard.len() >= COMPLETION_CAP {
-            // Oldest completions would be lost; keep newest (bounded).
-            guard.pop_front();
-        }
         guard.push_back(completion);
     }
 
@@ -132,6 +140,7 @@ impl Channels {
 pub struct StorageHandle {
     inner: Arc<Channels>,
     stop: Arc<AtomicBool>,
+    join: Arc<Mutex<Option<std::thread::JoinHandle<()>>>>,
 }
 
 impl StorageHandle {
@@ -161,6 +170,9 @@ impl StorageHandle {
     pub fn stop(&self) {
         self.stop.store(true, Ordering::Release);
         self.inner.requests_cv.notify_all();
+        if let Some(worker) = self.join.lock().expect("worker join lock poisoned").take() {
+            worker.join().expect("storage worker panicked");
+        }
     }
 
     /// Blocks until a completion arrives; used only during startup.
@@ -193,11 +205,12 @@ pub fn spawn(dir: PathBuf, record_cap: usize, wake_fd: i32) -> Result<StorageHan
     let handle = StorageHandle {
         inner: Arc::clone(&channels),
         stop: Arc::clone(&stop),
+        join: Arc::default(),
     };
 
     let worker_channels = Arc::clone(&channels);
     let worker_stop = Arc::clone(&stop);
-    std::thread::Builder::new()
+    let worker = std::thread::Builder::new()
         .name("dnxpro-storage".into())
         .stack_size(WORKER_STACK_BYTES)
         .spawn(move || {
@@ -205,7 +218,15 @@ pub fn spawn(dir: PathBuf, record_cap: usize, wake_fd: i32) -> Result<StorageHan
             // are per-thread and !Send by design (AGENTS.md rule 5).
             // A second small ring signals the reactor when completions are
             // queued (the write crosses the ring, plan section 5.2).
-            let wake = crate::io::file::BlockingRing::new().ok();
+            let wake = match crate::io::file::BlockingRing::new() {
+                Ok(wake) => wake,
+                Err(e) => {
+                    worker_channels.push_completion(StorageCompletion::Failed {
+                        reason: e.to_string(),
+                    });
+                    return;
+                }
+            };
             let io = match UringFs::new() {
                 Ok(io) => io,
                 Err(e) => {
@@ -241,6 +262,7 @@ pub fn spawn(dir: PathBuf, record_cap: usize, wake_fd: i32) -> Result<StorageHan
     // The caller (daemon startup) waits for the Started/Failed completion
     // itself; spawn only wires the worker. Drain-once semantics in spawn
     // would swallow the caller's snapshot.
+    *handle.join.lock().expect("worker join lock poisoned") = Some(worker);
     Ok(handle)
 }
 
@@ -249,7 +271,7 @@ fn run_worker(
     channels: Arc<Channels>,
     stop: Arc<AtomicBool>,
     wake_fd: i32,
-    mut wake: Option<crate::io::file::BlockingRing>,
+    mut wake: crate::io::file::BlockingRing,
 ) {
     loop {
         if stop.load(Ordering::Acquire) {
@@ -265,11 +287,11 @@ fn run_worker(
                         generation,
                         snapshot,
                     },
-                    Err(e) => StorageCompletion::Failed {
+                    Err(e) => StorageCompletion::CommitFailed {
                         reason: e.to_string(),
                     },
                 },
-                Err(e) => StorageCompletion::Failed {
+                Err(e) => StorageCompletion::CommitFailed {
                     reason: e.to_string(),
                 },
             },
@@ -281,9 +303,23 @@ fn run_worker(
             },
         };
         channels.push_completion(completion);
-        if let Some(ring) = wake.as_mut() {
-            // The wake-up itself is a ring WRITE (plan section 5.2).
-            let _ = ring.write_eventfd(wake_fd);
+        // The completion is queued exactly once. Retry only its notification.
+        while let Err(error) = wake.write_eventfd(wake_fd) {
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
+            use std::io::Write as _;
+            let _ = writeln!(std::io::stderr(), "storage notification failed: {error}");
+            let _guard = channels
+                .requests_cv
+                .wait_timeout(
+                    channels
+                        .requests
+                        .lock()
+                        .expect("storage queue lock poisoned"),
+                    Duration::from_millis(100),
+                )
+                .expect("storage queue lock poisoned");
         }
     }
 }

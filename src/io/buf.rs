@@ -2,8 +2,8 @@
 //!
 //! Every buffer handed to the kernel comes from a bounded pool of fixed
 //! 4 KiB slots backed by individually boxed arrays (stable addresses, so
-//! the msghdr built around one stays valid until its CQE). Guards return
-//! buffers on drop; exhausting the pool is an explicit error, never
+//! the msghdr built around one stays valid until its CQE). Dropping a guard frees its bytes. The submitter must call
+//! `BufPool::release` once after dropping it, only after its CQE; exhausting the pool is an explicit error, never
 //! unbounded growth (AGENTS.md rules 18-19).
 
 use crate::io::IoError;

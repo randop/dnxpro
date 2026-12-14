@@ -31,10 +31,12 @@ pub const TAG_CANCEL_ACK: u8 = 1;
 /// Identifier of a registered handler.
 pub type HandlerId = u32;
 /// Identifier of an outstanding operation slot.
-pub type SlotId = u32;
+pub type SlotId = u64;
+// Only indices are recycled. Public handles include the tag and generation.
+pub(crate) type CleanupQueue = std::rc::Rc<std::cell::RefCell<Vec<(i32, [Option<SlotId>; 2])>>>;
 
 /// One in-flight operation.
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub struct SlotEntry {
     generation: u32,
     owner: HandlerId,
@@ -43,6 +45,10 @@ pub struct SlotEntry {
     /// Embedded timespec so `IORING_OP_TIMEOUT` pointers stay valid until
     /// the CQE is reaped (AGENTS.md rule 3).
     ts: KernelTimespec,
+    cancelling: bool,
+    // A cancel acknowledgement never releases the target's lease.
+    lease: Option<std::rc::Rc<dyn std::any::Any>>,
+    stream: Option<Box<crate::io::net::tcp::StreamWrite>>,
 }
 
 /// What the reactor dispatches completions to.
@@ -59,8 +65,9 @@ pub trait Handler {
 /// The io_uring reactor. Single-threaded; `!Send` by ownership of the ring.
 pub struct Reactor {
     ring: Ring,
+    cleanup: CleanupQueue,
     slots: Box<[SlotEntry]>,
-    free_slots: Vec<SlotId>,
+    free_slots: Vec<u32>,
     handlers: Vec<Option<Box<dyn Handler>>>,
     free_handlers: Vec<HandlerId>,
     dispatching: Option<HandlerId>,
@@ -103,15 +110,19 @@ impl Reactor {
         let ring = Ring::new(sq, cq)?;
         let slots: Box<[SlotEntry]> = (0..MAX_SLOTS as u32)
             .map(|i| SlotEntry {
-                generation: i, // unique-ish start; only equality matters
+                generation: i.saturating_add(1), // unique-ish start; only equality matters
                 owner: 0,
                 user_data: 0,
                 ts: KernelTimespec::default(),
+                cancelling: false,
+                lease: None,
+                stream: None,
             })
             .collect();
-        let free_slots: Vec<SlotId> = (0..MAX_SLOTS as u32).rev().collect();
+        let free_slots: Vec<u32> = (0..MAX_SLOTS as u32).rev().collect();
         let mut out = Reactor {
             ring,
+            cleanup: Default::default(),
             slots,
             free_slots,
             handlers: Vec::new(),
@@ -209,22 +220,25 @@ impl Reactor {
         }
     }
 
-    fn alloc_slot(&mut self, _owner: HandlerId) -> Option<SlotId> {
+    fn alloc_slot(&mut self, _owner: HandlerId) -> Option<u32> {
         let slot = self.free_slots.pop()?;
         self.live = self.live.saturating_add(1);
         Some(slot)
     }
 
-    fn free_slot(&mut self, slot: SlotId) {
+    fn free_slot(&mut self, slot: u32) {
         let entry = &mut self.slots[slot as usize];
         entry.generation = entry.generation.wrapping_add(1) & 0x00ff_ffff;
         entry.owner = 0;
         entry.user_data = 0;
+        entry.cancelling = false;
+        entry.lease = None;
+        entry.stream = None;
         self.free_slots.push(slot);
         self.live = self.live.saturating_sub(1);
     }
 
-    fn build_user_data(&self, slot: SlotId, tag: u8) -> u64 {
+    fn build_user_data(&self, slot: u32, tag: u8) -> u64 {
         let entry = &self.slots[slot as usize];
         user_data::encode(tag, entry.generation, slot)
     }
@@ -236,26 +250,56 @@ impl Reactor {
     /// # Errors
     /// Returns [`IoError::Ring`] when the slot table is exhausted, or the
     /// ring error on a failed submission.
-    pub fn submit(&mut self, mut sqe: Sqe, tag: u8, owner: HandlerId) -> Result<SlotId, IoError> {
+    pub fn submit(&mut self, sqe: Sqe, tag: u8, owner: HandlerId) -> Result<SlotId, IoError> {
         let slot = self
             .alloc_slot(owner)
             .ok_or_else(|| IoError::Ring("slot table exhausted".into()))?;
+        self.submit_slot(slot, sqe, tag, owner)
+    }
+    fn submit_slot(
+        &mut self,
+        slot: u32,
+        mut sqe: Sqe,
+        tag: u8,
+        owner: HandlerId,
+    ) -> Result<SlotId, IoError> {
         let ud = self.build_user_data(slot, tag);
         sqe = sqe.with_user_data(ud);
         if self.ring.push(&sqe).is_err() {
             // SQ full: flush and retry once.
-            self.ring.flush_and_wait(0)?;
-            self.ring.push(&sqe).map_err(|e| {
-                self.free_slot(slot);
-                e
-            })?;
+            self.ring
+                .flush_and_wait(0)
+                .and_then(|()| self.ring.push(&sqe))
+                .inspect_err(|_| self.free_slot(slot))?;
         }
         self.slots[slot as usize].user_data = ud;
         self.slots[slot as usize].owner = owner;
         self.submissions = self.submissions.saturating_add(1);
-        Ok(slot)
+        Ok(ud)
     }
 
+    pub(crate) fn submit_post<T: 'static>(
+        &mut self,
+        sqe: Sqe,
+        tag: u8,
+        owner: HandlerId,
+        data: &std::rc::Rc<T>,
+    ) -> Result<SlotId, IoError> {
+        let slot = self.submit(sqe, tag, owner)?;
+        let lease = std::rc::Rc::clone(data);
+        self.slots[user_data::decode(slot).2 as usize].lease = Some(lease);
+        Ok(slot)
+    }
+    pub(crate) fn send_stream(
+        &mut self,
+        mut send: Box<crate::io::net::tcp::StreamWrite>,
+        tag: u8,
+        owner: HandlerId,
+    ) -> Result<SlotId, IoError> {
+        let slot = self.submit(send.sqe(), tag, owner)?;
+        self.slots[user_data::decode(slot).2 as usize].stream = Some(send);
+        Ok(slot)
+    }
     /// Arms a relative timer that completes as `tag` for `owner`.
     ///
     /// The timespec lives inside the slot entry until the CQE is reaped.
@@ -268,21 +312,21 @@ impl Reactor {
         tag: u8,
         owner: HandlerId,
     ) -> Result<SlotId, IoError> {
-        let slot = self
-            .alloc_slot(owner)
-            .ok_or_else(|| IoError::Ring("slot table exhausted".into()))?;
-        self.slots[slot as usize].ts = KernelTimespec {
+        let ts = KernelTimespec {
             sec: i64::try_from(delay.as_secs())
                 .map_err(|_| IoError::Ring("timeout overflow".into()))?,
             nsec: i64::from(delay.subsec_nanos()),
         };
+        let slot = self
+            .alloc_slot(owner)
+            .ok_or_else(|| IoError::Ring("slot table exhausted".into()))?;
+        self.slots[slot as usize].ts = ts;
         // SAFETY: the timespec is inside the boxed slot array, which never
         // reallocates; the slot is not reused until the CQE for this op is
         // reaped, so the pointer stays valid for the kernel's lifetime rule.
         let ts_ptr: *const KernelTimespec = &self.slots[slot as usize].ts;
-        let sqe = crate::io::op::Sqe::timeout(unsafe { &*ts_ptr }, 0, false);
-        self.submit(sqe, tag, owner)?;
-        Ok(slot)
+        let sqe = crate::io::op::Sqe::timeout(ts_ptr, 0, false);
+        self.submit_slot(slot, sqe, tag, owner)
     }
 
     /// Cancels the operation occupying `slot` (AGENTS.md rule 3: the buffer
@@ -292,13 +336,53 @@ impl Reactor {
     /// # Errors
     /// Returns the submit error.
     pub fn cancel(&mut self, slot: SlotId) -> Result<(), IoError> {
-        let entry = &self.slots[slot as usize];
-        let target = entry.user_data;
+        let target = slot;
+        let slot = user_data::decode(target).2;
+        let Some(entry) = self.slots.get(slot as usize) else {
+            return Ok(());
+        };
+        if entry.user_data != target || target == 0 {
+            return Ok(());
+        }
+        if let Some(send) = self.slots[slot as usize].stream.as_mut() {
+            send.cancelled = true;
+        }
         let sqe = crate::io::op::Sqe::cancel(target);
         self.submit(sqe, TAG_CANCEL_ACK, self.sink)?;
+        self.slots[slot as usize].cancelling = true;
         Ok(())
     }
 
+    pub(crate) fn cleanup_queue(&self) -> CleanupQueue {
+        std::rc::Rc::clone(&self.cleanup)
+    }
+    fn active(&self, handle: SlotId) -> bool {
+        self.slots
+            .get(user_data::decode(handle).2 as usize)
+            .is_some_and(|e| e.user_data == handle && handle != 0)
+    }
+    #[cfg(feature = "server")]
+    pub(crate) fn rollback_reads(&mut self, owner: HandlerId) -> Result<(), IoError> {
+        let reads: Vec<_> = self
+            .slots
+            .iter()
+            .filter(|e| {
+                e.owner == owner
+                    && matches!(
+                        user_data::decode(e.user_data).0,
+                        crate::io::event::TAG_SIGNAL | crate::io::event::TAG_EVENTFD
+                    )
+            })
+            .map(|e| e.user_data)
+            .collect();
+        for &handle in &reads {
+            self.cancel(handle)?;
+        }
+        while reads.iter().any(|&h| self.active(h)) {
+            self.run_once()?;
+        }
+        Ok(())
+    }
     /// Submits an fd close through the ring (steady-state closes must not be
     /// plain syscalls).
     ///
@@ -316,6 +400,27 @@ impl Reactor {
     /// # Errors
     /// Returns ring errors; a fatal enter error surfaces here.
     pub fn run_once(&mut self) -> Result<u32, IoError> {
+        let cleanup = std::mem::take(&mut *self.cleanup.borrow_mut());
+        for (fd, mut slots) in cleanup {
+            let mut active = false;
+            for handle in &mut slots {
+                if let Some(h) = *handle {
+                    if self.active(h) {
+                        active = true;
+                        if !self.slots[user_data::decode(h).2 as usize].cancelling {
+                            self.cancel(h)?;
+                        }
+                    } else {
+                        *handle = None;
+                    }
+                }
+            }
+            if active {
+                self.cleanup.borrow_mut().push((fd, slots));
+            } else {
+                self.close_fd(fd)?;
+            }
+        }
         if self.live == 0 && self.ring.queued() == 0 {
             return Ok(0);
         }
@@ -336,7 +441,7 @@ impl Reactor {
         Ok(total)
     }
 
-    fn dispatch_cqe(&mut self, cqe: Cqe) {
+    fn dispatch_cqe(&mut self, mut cqe: Cqe) {
         let (tag, generation, slot) = user_data::decode(cqe.user_data);
         if self.slots.get(slot as usize).is_none() {
             return;
@@ -347,12 +452,36 @@ impl Reactor {
             return;
         }
         let owner = entry.owner;
+        if let Some(send) = self.slots[slot as usize].stream.as_mut() {
+            if cqe.res > 0 && !send.cancelled {
+                send.offset = send.offset.saturating_add(cqe.res as usize);
+                if send.offset < send.bytes.len() {
+                    let sqe = send.sqe().with_user_data(cqe.user_data);
+                    if self
+                        .ring
+                        .push(&sqe)
+                        .or_else(|_| {
+                            self.ring.flush_and_wait(0)?;
+                            self.ring.push(&sqe)
+                        })
+                        .is_ok()
+                    {
+                        return;
+                    }
+                    cqe.res = -libc::EIO;
+                } else {
+                    cqe.res = i32::try_from(send.offset).unwrap_or(-libc::EIO);
+                }
+            } else if cqe.res >= 0 {
+                cqe.res = -libc::EPIPE;
+            }
+        }
         self.free_slot(slot);
         self.completions = self.completions.saturating_add(1);
         let handler = self.take_handler(owner);
         if let Some(mut handler) = handler {
             self.dispatching = Some(owner);
-            handler.on_complete(self, slot, tag, cqe.res, cqe.flags);
+            handler.on_complete(self, cqe.user_data, tag, cqe.res, cqe.flags);
             self.dispatching = None;
             self.restore_handler(owner, handler);
         }
@@ -413,4 +542,36 @@ mod tests {
         assert_eq!(rt.live(), 0, "slot freed after completion");
         let _ = slot;
     }
+}
+
+#[cfg(all(test, feature = "server"))]
+#[test]
+fn cancelled_read_holds_lease_and_stale_handles_are_ignored() {
+    let Ok(mut rt) = Reactor::new() else {
+        eprintln!("skipping: io_uring unavailable");
+        return;
+    };
+    let owner = rt.reserve_handler();
+    let mut waiter = crate::io::event::EventWaiter::new().expect("eventfd");
+    waiter.arm(&mut rt, owner).expect("arm read");
+    assert!(
+        waiter.arm(&mut rt, owner).is_err(),
+        "second read must not share storage"
+    );
+    rt.rollback_reads(owner).expect("cancel and reap read");
+    while rt.live() > 0 {
+        rt.run_once().expect("reap cancellation");
+    }
+    let first = rt
+        .arm_timeout(Duration::from_millis(1), 42, owner)
+        .expect("timer");
+    assert_eq!(rt.live(), 1);
+    rt.run_once().expect("reap timer");
+    assert_eq!(rt.live(), 0);
+    let next = rt.submit(Sqe::nop(), 42, owner).expect("reuse");
+    assert_ne!(first, next);
+    rt.cancel(first).expect("ignore old handle");
+    assert_eq!(rt.live(), 1);
+    rt.run_once().expect("reap nop");
+    assert_eq!(rt.live(), 0);
 }

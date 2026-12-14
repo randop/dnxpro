@@ -69,20 +69,9 @@ pub fn connect(path: &Path) -> Result<i32, CtlClientError> {
     if !path.exists() {
         return Err(CtlClientError::NotRunning(path.to_path_buf()));
     }
+    let addr = crate::io::sys::unix_addr(path)?;
     let fd = crate::io::sys::socket(libc::AF_UNIX, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0)
         .map_err(|errno| IoError::Syscall("socket(af_unix)", errno))?;
-    let mut addr: libc::sockaddr_un = unsafe { core::mem::zeroed() };
-    addr.sun_family = libc::AF_UNIX as u16;
-    let addr_bytes = path.as_os_str().as_encoded_bytes();
-    if addr_bytes.len() >= addr.sun_path.len() {
-        let _ = crate::io::sys::close(fd);
-        return Err(IoError::Syscall("socket(af_unix)", libc::ENAMETOOLONG).into());
-    }
-    let path_bytes: &[libc::c_char] = unsafe {
-        // SAFETY: same bytes, viewed as c_char for the libc struct.
-        core::mem::transmute::<&[u8], &[libc::c_char]>(addr_bytes)
-    };
-    addr.sun_path[..addr_bytes.len()].copy_from_slice(path_bytes);
     let len = core::mem::size_of::<libc::sockaddr_un>() as u32;
     crate::io::sys::connect_unix(fd, &addr, len).map_err(|errno| {
         let _ = crate::io::sys::close(fd);
@@ -93,16 +82,28 @@ pub fn connect(path: &Path) -> Result<i32, CtlClientError> {
 
 /// One submit-and-wait WRITE on a plain ring (the `dnxtool` one-shot path).
 fn ring_write(ring: &mut Ring, fd: i32, data: &[u8]) -> Result<(), IoError> {
-    let sqe = crate::io::op::Sqe::write(fd, data.as_ptr(), data.len() as u32, 0);
-    let mut sqe = sqe;
-    sqe = sqe.with_user_data(0x5d5b_0001);
-    ring.push(&sqe)?;
-    match ring.submit_wait_one() {
-        Ok(cqe) if cqe.user_data == 0x5d5b_0001 && cqe.res >= 0 => Ok(()),
-        Ok(cqe) if cqe.user_data == 0x5d5b_0001 => Err(IoError::Syscall("write(ctl)", -cqe.res)),
-        Ok(_) => Err(IoError::Ring("ctl write marker mismatch".into())),
-        Err(e) => Err(e),
+    let mut remaining = data;
+    while !remaining.is_empty() {
+        let len = u32::try_from(remaining.len())
+            .map_err(|_| IoError::Ring("ctl write too large".into()))?;
+        ring.push(
+            &crate::io::Sqe::write(fd, remaining.as_ptr(), len, 0).with_user_data(0x5d5b_0001),
+        )?;
+        let cqe = ring.submit_wait_one()?;
+        if cqe.user_data != 0x5d5b_0001 {
+            return Err(IoError::Ring("ctl write marker mismatch".into()));
+        }
+        if cqe.res <= 0 {
+            return Err(IoError::Syscall(
+                "write(ctl)",
+                if cqe.res == 0 { libc::EIO } else { -cqe.res },
+            ));
+        }
+        remaining = remaining
+            .get(usize::try_from(cqe.res).unwrap_or(usize::MAX)..)
+            .ok_or_else(|| IoError::Ring("invalid write size".into()))?;
     }
+    Ok(())
 }
 
 /// One submit-and-wait READ on a plain ring.
@@ -176,7 +177,9 @@ pub struct CtlClientIo {
     decode: FrameDecoder,
     recv: TcpRecvPost,
     send: TcpSendPost,
+    cleanup: Option<crate::io::reactor::CleanupQueue>,
     recv_slot: Option<SlotId>,
+    send_slot: Option<SlotId>,
 }
 
 /// Outcome of feeding received bytes.
@@ -202,7 +205,9 @@ impl CtlClientIo {
             decode: FrameDecoder::new(),
             recv: TcpRecvPost::new(),
             send: TcpSendPost::new(),
+            cleanup: None,
             recv_slot: None,
+            send_slot: None,
         })
     }
 
@@ -223,6 +228,7 @@ impl CtlClientIo {
     /// # Errors
     /// Returns the submit error.
     pub fn arm_recv(&mut self, rt: &mut Reactor, owner: HandlerId, tag: u8) -> Result<(), IoError> {
+        self.cleanup = Some(rt.cleanup_queue());
         let slot = self.recv.arm(rt, self.fd, 4096, owner, tag)?;
         self.recv_slot = Some(slot);
         Ok(())
@@ -241,12 +247,27 @@ impl CtlClientIo {
     ) -> Result<(), IoError> {
         let mut wire = Vec::with_capacity(request.len().min(MAX_REQUEST) + 4);
         encode_frame(request, &mut wire);
-        self.send.send(rt, self.fd, &wire, owner, tag).map(|_| ())
+        self.cleanup = Some(rt.cleanup_queue());
+        self.send_slot = Some(self.send.send(rt, self.fd, &wire, owner, tag)?);
+        Ok(())
     }
 
+    #[cfg(feature = "api")]
+    pub(crate) fn sent(&mut self, slot: SlotId) -> bool {
+        if self.send_slot != Some(slot) {
+            return false;
+        }
+        self.send_slot = None;
+        true
+    }
+    #[cfg(feature = "api")]
+    pub(crate) fn sending(&self) -> bool {
+        self.send_slot.is_some()
+    }
     /// Bytes received after a completion (empty on error).
     #[must_use]
-    pub fn completed(&self, res: i32) -> Vec<u8> {
+    pub fn completed(&mut self, res: i32) -> Vec<u8> {
+        self.recv_slot = None;
         if res <= 0 {
             return Vec::new();
         }
@@ -281,6 +302,18 @@ impl CtlClientIo {
 
 impl Drop for CtlClientIo {
     fn drop(&mut self) {
+        // Destructors cannot block or re-enter a handler. The owning reactor
+        // cancels and reaps both posts, retaining the fd until they finish.
+        if let Some(queue) = self.cleanup.take() {
+            if std::rc::Rc::strong_count(&queue) > 1
+                && (self.recv_slot.is_some() || self.send_slot.is_some())
+            {
+                queue
+                    .borrow_mut()
+                    .push((self.fd, [self.recv_slot, self.send_slot]));
+                return;
+            }
+        }
         let _ = crate::io::sys::close(self.fd);
     }
 }

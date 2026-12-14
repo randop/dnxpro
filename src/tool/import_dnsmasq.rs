@@ -7,7 +7,7 @@
 ///
 /// # Errors
 /// Returns a conversion error when the generated TOML does not validate.
-pub fn convert(text: &str) -> Result<String, String> {
+pub fn convert(text: &str) -> Result<(String, Vec<String>), String> {
     let mut upstreams: Vec<String> = Vec::new();
     let mut per_domain: Vec<String> = Vec::new();
     let mut hosts_files: Vec<String> = Vec::new();
@@ -21,7 +21,23 @@ pub fn convert(text: &str) -> Result<String, String> {
     let mut listeners: Vec<String> = Vec::new();
 
     for raw_line in text.lines() {
-        let line = raw_line.split('#').next().unwrap_or("").trim();
+        let line = raw_line.trim();
+        let server = line
+            .split_once('=')
+            .is_some_and(|(k, _)| k.trim() == "server");
+        let end = line
+            .match_indices('#')
+            .find(|(i, _)| {
+                !server
+                    || line
+                        .get(..*i)
+                        .is_none_or(|v| v.ends_with(char::is_whitespace))
+                    || !line
+                        .get(i.saturating_add(1)..)
+                        .is_some_and(|v| v.starts_with(|c: char| c.is_ascii_digit()))
+            })
+            .map_or(line.len(), |(i, _)| i);
+        let line = line.get(..end).unwrap_or_default().trim();
         if line.is_empty() {
             continue;
         }
@@ -139,10 +155,15 @@ pub fn convert(text: &str) -> Result<String, String> {
     }
     // The daemon validates the file when it loads; conversion only
     // guarantees the syntax of the directives it understood.
-    Ok(out)
+    Ok((out, unknown))
 }
 
 fn normalize_upstream(target: &str) -> String {
+    if let Some((ip, port)) = target.split_once('#') {
+        if let Ok(ip) = ip.parse::<std::net::Ipv6Addr>() {
+            return format!("[{ip}]:{port}");
+        }
+    }
     target.replace('#', ":")
 }
 
@@ -170,7 +191,7 @@ domain-needed
 bogus-priv
 strict-order
 ";
-        let toml = convert(dnsmasq).expect("conversion validates");
+        let (toml, _) = convert(dnsmasq).expect("conversion validates");
         assert!(toml.contains("mode = \"strict_order\""), "{toml}");
         assert!(toml.contains("\"10.0.0.1\""), "{toml}");
         assert!(toml.contains("\"/corp.example/10.1.0.5\""), "{toml}");

@@ -15,6 +15,8 @@ pub enum Routing {
     /// Never forward (dnsmasq `local=`; a miss is answered NXDOMAIN when
     /// the zone is authoritative, plan D-22).
     LocalOnly,
+    /// Refuse only after a local miss.
+    NoUpstream,
     /// Forward through these upstream addresses, in attempt order.
     Forward(Vec<std::net::SocketAddr>),
     /// Refuse the query outright.
@@ -67,7 +69,7 @@ pub fn route_query(
         Some((_suffix, servers)) => {
             Routing::Forward(ordered(servers, config.upstream_mode, healthy))
         }
-        None if config.upstream_servers.is_empty() => Routing::Refuse("no upstream configured"),
+        None if config.upstream_servers.is_empty() => Routing::NoUpstream,
         None => Routing::Forward(ordered(
             config.upstream_servers.as_slice(),
             config.upstream_mode,
@@ -115,23 +117,21 @@ pub fn is_private_reverse(name: &str) -> bool {
         return is_private(&ip);
     }
     if let Some(prefix) = lower.strip_suffix(".ip6.arpa") {
-        // 32 nibbles reversed; take the last 32 (the head of the address).
-        let nibbles: Vec<&str> = prefix.split('.').filter(|p| !p.is_empty()).rev().collect();
-        if nibbles.len() < 32 {
-            return false;
-        }
-        let mut ip = [0u16; 8];
-        for (word, chunk) in nibbles[32..].chunks(4).enumerate() {
-            if word >= 8 {
-                break;
+        let mut addr = 0u128;
+        let mut labels = prefix.split('.').rev();
+        for _ in 0..32 {
+            let Some(label) = labels.next() else {
+                return false;
+            };
+            if label.len() != 1 {
+                return false;
             }
-            let text: String = chunk.iter().copied().collect::<String>();
-            if let Ok(value) = u16::from_str_radix(&text, 16) {
-                ip[word] = value;
-            }
+            let Ok(n) = u128::from_str_radix(label, 16) else {
+                return false;
+            };
+            addr = (addr << 4) | n;
         }
-        let addr = std::net::Ipv6Addr::new(ip[0], ip[1], ip[2], ip[3], ip[4], ip[5], ip[6], ip[7]);
-        return is_private(&IpAddr::V6(addr));
+        return labels.next().is_none() && is_private(&IpAddr::V6(addr.into()));
     }
     false
 }
@@ -153,7 +153,7 @@ pub fn is_private(ip: &IpAddr) -> bool {
         IpAddr::V6(v6) => {
             let seg = v6.segments();
             seg[0] & 0xfe00 == 0xfc00 // fc00::/7 ULA
-                || seg[0] == 0xfe80 // link-local
+                || seg[0] & 0xffc0 == 0xfe80 // link-local
                 || (seg[0] == 0 && seg[1] == 0 && seg[2] == 0 && seg[3] == 0 && seg[4] == 0
                     && seg[5] == 0 && seg[6] == 0 && seg[7] == 1) // ::1
                 || v6.is_loopback()
@@ -197,6 +197,21 @@ mod tests {
 
     #[test]
     fn reverse_names_map_to_private_addresses() {
+        for (ip, private) in [
+            ("fc00::1", true),
+            ("fe90::1", true),
+            ("fec0::1", false),
+            ("2001:db8::1", false),
+        ] {
+            let addr = ip.parse::<std::net::Ipv6Addr>().expect("address");
+            let mut reverse = String::new();
+            for digit in format!("{:032x}", u128::from(addr)).chars().rev() {
+                reverse.push(digit);
+                reverse.push('.');
+            }
+            reverse.push_str("ip6.arpa");
+            assert_eq!(is_private_reverse(&reverse), private, "{ip}");
+        }
         assert!(
             is_private_reverse("3.2.1.168.192.in-addr.arpa"),
             "192.168.1.2 reverse is private"

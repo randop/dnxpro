@@ -46,11 +46,7 @@ impl LogRing {
     /// Pushes one line (bounded; oldest lines drop).
     pub fn push(&self, level: &'static str, message: &str) {
         let message = if message.len() > LINE_CAP {
-            let cut = message
-                .char_indices()
-                .nth(LINE_CAP)
-                .map(|(idx, _)| idx)
-                .unwrap_or(LINE_CAP);
+            let cut = message.floor_char_boundary(LINE_CAP.saturating_sub("…".len()));
             format!("{}…", &message[..cut])
         } else {
             message.to_owned()
@@ -95,7 +91,7 @@ macro_rules! log_info {
             let message = format!($($arg)*);
             $ring.push("info", &message);
             if std::env::var("DNXPRO_STDERR").as_deref() == Ok("1") {
-                eprintln!("dnxpro info: {message}");
+                let _ = ::std::io::Write::write_fmt(&mut ::std::io::stderr(), format_args!("dnxpro info: {message}\n"));
             }
         }
     };
@@ -109,7 +105,7 @@ macro_rules! log_warn {
             let message = format!($($arg)*);
             $ring.push("warn", &message);
             if std::env::var("DNXPRO_STDERR").as_deref() == Ok("1") {
-                eprintln!("dnxpro warn: {message}");
+                let _ = ::std::io::Write::write_fmt(&mut ::std::io::stderr(), format_args!("dnxpro warn: {message}\n"));
             }
         }
     };
@@ -122,7 +118,7 @@ macro_rules! log_error {
         {
             let message = format!($($arg)*);
             $ring.push("error", &message);
-            eprintln!("dnxpro error: {message}");
+            let _ = ::std::io::Write::write_fmt(&mut ::std::io::stderr(), format_args!("dnxpro error: {message}\n"));
         }
     };
 }

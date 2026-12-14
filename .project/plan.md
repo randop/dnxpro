@@ -66,6 +66,10 @@ Boot ROM and bootloader regions stay raw and untouched. The goal is **all usable
 
 ### 2.2 Non-goals for the first release
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:1711811b293b25fd5b1ea41d82f68e3d4699122247c5ea56581fedddde83fbc6 -->
+
 - DHCP, TFTP, router-advertisement or any other dnsmasq non-DNS function.
 - Caching of upstream (internet) DNS answers of any kind: positive, negative, stale, prefetched or persisted.
 - Iterative recursion from the root (on hold, D-19).
@@ -75,9 +79,11 @@ Boot ROM and bootloader regions stay raw and untouched. The goal is **all usable
 - MongoDB compatibility, BSON, general document queries, JSON persistence or JSON configuration.
 - Distributed operation, replication, clustering.
 - TLS termination in `dnxapi` (v1 binds loopback/LAN and documents a reverse-proxy or VPN; see §12.6).
-- Loading the full dataset, full key index, all rules or all RRsets into RAM.
+- Loading upstream data or an unbounded dataset into RAM. In v1 the entire bounded admin dataset, including its key index and RRsets, is resident (§9.7, D-15). Rewrite rules are deferred (D-21).
 - Direct NAND/MTD programming from the application.
 - Unverified repartitioning of a production board.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ---
 
@@ -592,6 +598,10 @@ All ring errors map to a typed `IoError { op, errno, user_data_kind }`. `-EINTR`
 
 Upstream selection is modeled on dnsmasq so existing operators have predictable behavior:
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:803177ca6aa357921a4672ee559c6fa6bbec288bfdf2f022947b9e9f1614a8b8 -->
+
 | Concept | dnxpro behavior |
 |---|---|
 | Global upstreams | Ordered list; default **try in order with failover**, or **all-servers** (query all, first valid wins), or **strict-order** (never reorder) |
@@ -604,10 +614,18 @@ Upstream selection is modeled on dnsmasq so existing operators have predictable 
 | Truncation | On TC=1 from an upstream over UDP, retry over TCP (pooled slot) |
 | resolv.conf-style import | Optional `resolv_file` read at start/reload, with change detection by `statx` mtime on a timer |
 | EDNS | Forward client EDNS with clamped payload size; add/remove OPT as configured; optionally `edns-client-subnet` is **off** and not implemented in v1 |
-| Rebind protection | `stop_dns_rebind` = post-rewrite rule dropping upstream answers containing RFC 1918/loopback/link-local addresses (domain allow-list exceptions) |
-| Bogus NXDOMAIN | Upstream answers whose A/AAAA match a configured address list are converted to NXDOMAIN |
+| Rebind protection | **Not supported** in v1. `stop_dns_rebind` and exceptions require the deferred rewrite engine. |
+| Bogus NXDOMAIN and AAAA filtering | **Not supported** in v1. Any accepted settings have no effect until the rewrite engine ships. |
 
-All of the above are expressible as configuration plus built-in rule templates compiled into the rewrite engine, so there is one mechanism, not two.
+<!-- /coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e64d67744c63556460c16cf1051a72f36f9dd77327bfe272375b4f839c2c5cb8 -->
+
+The POST actions above are deferred under D-21. V1 exposes hook points only.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ### 8.4 Upstream security hardening (`core/resolver/upstream.rs`)
 
@@ -1243,6 +1261,10 @@ This is a **dnxpro configuration contract**, not a claim the engine accepts thes
 
 ### 13.2 dnsmasq compatibility map (`docs/dnsmasq-compat.md`)
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:f341ab894f93f99fcf87b77311f5e567651505493fccaa497ea6a1da59580e0c -->
+
 | dnsmasq option | dnxpro | Status |
 |---|---|---|
 | `server=`, `server=/dom/ip` | `forward.upstreams`, `[[forward.domain]]` | Supported |
@@ -1255,15 +1277,17 @@ This is a **dnxpro configuration contract**, not a claim the engine accepts thes
 | `min-cache-ttl`, `max-cache-ttl` | none; use a rewrite `CLAMP_TTL` rule to alter TTLs seen by clients | **Not supported** by design |
 | `neg-ttl`, `no-negcache` | none (nothing from upstream is cached) | **Not supported** by design |
 | `local-ttl`, `auth-ttl` | `local.*_ttl` | Supported |
-| `bogus-nxdomain` | POST `BOGUS_TO_NXDOMAIN` | Supported |
-| `stop-dns-rebind`, `rebind-domain-ok` | POST `REBIND_PROTECT` + exceptions | Supported |
-| `filter-AAAA` (dnsmasq 2.8x+ builds) | POST `FILTER_AAAA` | Supported |
+| `bogus-nxdomain` | POST `BOGUS_TO_NXDOMAIN` | **Not supported** in v1; accepted settings have no effect until the rewrite engine ships |
+| `stop-dns-rebind`, `rebind-domain-ok` | POST `REBIND_PROTECT` + exceptions | **Not supported** in v1; accepted settings have no effect until the rewrite engine ships |
+| `filter-AAAA` (dnsmasq 2.8x+ builds) | POST `FILTER_AAAA` | **Not supported** in v1; accepted settings have no effect until the rewrite engine ships |
 | `domain-needed`, `bogus-priv` | `server.*` | Supported |
 | `listen-address`, `interface`, `bind-interfaces` | `server.listen`, bind-device | Supported |
 | `port`, `edns-packet-max` | `server.listen`, `edns_udp_max` | Supported |
 | `dhcp-*`, `enable-ra`, `tftp-*` | — | **Not supported** (reported by importer) |
 | `dnssec*`, `ipset=`, `nftset=`, `conntrack`, `ptr-record` variants | — | Not in v1; importer lists each line explicitly |
 | `log-queries`, `log-facility` | `[log]` RAM ring | Different by design (NAND) |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 `dnxtool import-dnsmasq` never guesses: unsupported lines are emitted as comments with the reason, and the exit code is non-zero if any were found unless `--lenient`.
 
@@ -1401,6 +1425,10 @@ Never expose sensitive record content in diagnostics; use sanitized names or has
 
 ## 18. Security model
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:e574667528eed9f9fba9f0933ef1c023826e8f2597e82b6078532a8187620968 -->
+
 | Threat | Control |
 |---|---|
 | Open resolver abuse / amplification | Default ACL = private ranges only; EDNS size cap 1232; response rate limiting; `ANY` handling policy (minimal response) |
@@ -1410,10 +1438,12 @@ Never expose sensitive record content in diagnostics; use sanitized names or has
 | Control-socket abuse | Filesystem permissions + `SO_PEERCRED` roles, frame/size/rate limits, max connections |
 | API abuse | Loopback default, bearer tokens (hashed), scopes, per-token rate limit, hard HTTP limits, no chunked bodies, fuzzed parser |
 | Rewrite misuse | Immutable config-sourced rules, audit counters, `rule test` dry-run, loop/work limits |
-| DNS rebinding of local services | Built-in rebind-protection action with allow-list exceptions |
+| DNS rebinding of local services | **Not supported** in v1; protection and exceptions require the deferred rewrite engine. |
 | Local data tampering | Admin-role gating, engine checksums, no automatic destructive repair |
 | Supply chain | Pinned commits/lockfile, `cargo audit/deny`, SBOM |
 | Privilege | Bind then drop privileges, `no_new_privs`, seccomp allowlist |
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 The documented limit: without DNSSEC validation (v1), dnxpro does not defend end-clients against a compromised upstream; operators needing that must use a validating upstream or wait for D-6.
 
@@ -1663,9 +1693,13 @@ P0 ──────────────────> P9 (parallel, spare b
 
 dnxpro is ready for first production deployment when:
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:c804746c0d0a317e933c345d3ffd00ffbc05fcf90b330e0c824aca7ef02c9cd6 -->
+
 - the exact board, NAND, kernel and io_uring tier are identified and recorded;
 - the syscall-allowlist gate proves `dnxpro`, `dnxtool` and `dnxapi` perform all steady-state I/O through io_uring on ARM32/UBIFS, and LSM file operations are confirmed to use the raw ring backend;
-- the forwarder, admin read cache, local data and rewrite engine meet their behavior suites, and no upstream answer is retained in RAM or on flash (test green); including the dnsmasq-equivalence tests;
+- the forwarder, admin read cache, local data and rewrite hooks pass their v1 behavior suites, and no upstream answer is retained in RAM or on flash. Rewrite actions and their dnsmasq equivalence tests are deferred (D-21);
 - the Coordinode revision and Buffa generator are pinned; storage and control protocol are binary protobuf with no JSON/BSON/Serde; JSON exists only behind `api-json` at the HTTP edge;
 - the durable store and the RAM admin index are tested with the expected dataset (about 1,000 records) and the 10× envelope (10,000 records), with measured startup load time, atomic index swap and commit durability;
 - memory, queue and fd limits are measured and enforced; `dnxpro` ≤ 32 MiB and `dnxapi` ≤ 6 MiB RSS at peak test load, or the budgets are revised with evidence;
@@ -1673,5 +1707,7 @@ dnxpro is ready for first production deployment when:
 - the unified UBI layout has passed boot, update, recovery and power-cut testing;
 - NAND write amplification is measured and within the budget derived from the actual flash part;
 - an operator can inspect, back up, restore and roll back the device, and migrate from dnsmasq, without manually modifying raw NAND.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 **The governing design rule:** preserve the boot chain, let UBI/UBIFS manage NAND, keep DNS data on disk, use bounded RAM only for performance, route every data-plane I/O through io_uring, let `dnxpro` alone own state, make every rewrite a deliberate auditable rule, and make every durability claim traceable to a tested flush-on-commit sequence.

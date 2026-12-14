@@ -293,7 +293,10 @@ impl Ring {
         let flags = u32::from(wants_events) * sys::enter_flags::GETEVENTS;
         loop {
             match sys::io_uring_enter(self.fd, to_submit, min_complete, flags) {
-                Ok(_) => return Ok(()),
+                Ok(_) => {
+                    self.sq_cached_head = self.read_sq_head();
+                    return Ok(());
+                }
                 Err(errno) if errno == libc::EINTR => continue,
                 Err(errno) => return Err(IoError::Syscall("io_uring_enter", errno)),
             }

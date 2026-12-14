@@ -28,14 +28,7 @@ pub struct ToolError(pub String);
 /// Returns a tool error with a human-readable diagnostic.
 pub fn run() -> Result<(), ToolError> {
     let argv: Vec<String> = std::env::args().skip(1).collect();
-    let mut cmdline = crate::tool::args::parse(&argv).map_err(ToolError)?;
-    // `query` takes the owner name as its first positional; the generic
-    // parser would otherwise stash it in the subcommand slot.
-    if cmdline.command == "query" {
-        if let Some(name) = cmdline.subcommand.take() {
-            cmdline.positionals.insert(0, name);
-        }
-    }
+    let cmdline = crate::tool::args::parse(&argv).map_err(ToolError)?;
     let socket = socket_path(&cmdline);
     let command = cmdline.command.as_str();
     let sub = cmdline.subcommand.clone().unwrap_or_default();
@@ -327,7 +320,9 @@ fn cmd_record_put(args: &crate::tool::args::Args, socket: &Path) -> Result<(), T
     let ttl: u32 = args
         .flags
         .get("ttl")
-        .and_then(|t| t.parse().ok())
+        .map(|t| t.parse())
+        .transpose()
+        .map_err(|_| ToolError("invalid --ttl".into()))?
         .unwrap_or(300);
     let rdata = encode_address(&type_text, &value)?;
     let request = ctl_request(
@@ -551,8 +546,14 @@ fn cmd_import_dnsmasq(args: &crate::tool::args::Args) -> Result<(), ToolError> {
         .unwrap_or_else(|| "dnxpro.toml".to_owned());
     let text =
         std::fs::read_to_string(&input).map_err(|e| ToolError(format!("read {}: {e}", input)))?;
-    let converted = crate::tool::import_dnsmasq::convert(&text)
+    let (converted, unsupported) = crate::tool::import_dnsmasq::convert(&text)
         .map_err(|e| ToolError(format!("dnsmasq import: {e}")))?;
+    if !unsupported.is_empty() && !args.bare_flags.iter().any(|f| f == "lenient") {
+        return Err(ToolError(format!(
+            "unsupported dnsmasq directives: {}",
+            unsupported.join(", ")
+        )));
+    }
     std::fs::write(&output, converted).map_err(|e| ToolError(format!("write {}: {e}", output)))?;
     crate::tool::render::line(&format!("wrote {output}")).map_err(|e| ToolError(e.to_string()))
 }

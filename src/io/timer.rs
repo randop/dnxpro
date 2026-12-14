@@ -27,3 +27,8 @@ pub const UPSTREAM_PROBE: Duration = Duration::from_secs(30);
 pub fn ms(millis: u64) -> Duration {
     Duration::from_millis(millis)
 }
+
+#[cfg(feature = "server")]
+pub(crate) fn now() -> std::time::Instant {
+    std::time::Instant::now()
+}

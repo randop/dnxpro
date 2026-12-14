@@ -11,13 +11,27 @@ use crate::storage::key;
 use std::collections::BTreeMap;
 
 /// The in-memory store.
-#[derive(Debug, Default, Clone)]
+#[derive(Debug, Clone)]
 pub struct MemStorage {
     data: BTreeMap<Vec<u8>, Vec<u8>>,
     generation: u64,
+    record_cap: usize,
 }
 
+impl Default for MemStorage {
+    fn default() -> Self {
+        Self::with_cap(crate::storage::worker::DEFAULT_RECORD_CAP)
+    }
+}
 impl MemStorage {
+    /// An empty store with a fixed live row limit.
+    pub fn with_cap(record_cap: usize) -> Self {
+        Self {
+            record_cap,
+            generation: 0,
+            data: BTreeMap::new(),
+        }
+    }
     /// An empty store.
     #[must_use]
     pub fn new() -> Self {
@@ -29,6 +43,9 @@ impl MemStorage {
     /// # Errors
     /// Returns a storage error on key/codec failure.
     pub fn commit(&mut self, batch: &Batch) -> Result<u64, StorageError> {
+        batch.validate_bounds(self.records(), self.record_cap, |key| {
+            Ok(self.data.contains_key(key))
+        })?;
         self.generation = self.generation.saturating_add(1);
         for op in batch_ops(batch) {
             match op {
@@ -77,7 +94,15 @@ impl MemStorage {
     /// Live record count.
     #[must_use]
     pub fn records(&self) -> usize {
-        self.data.len()
+        self.data
+            .keys()
+            .filter(|k| {
+                matches!(
+                    key::decode(k),
+                    Ok(key::KeyKind::Zone { .. } | key::KeyKind::Rrset { .. })
+                )
+            })
+            .count()
     }
 }
 

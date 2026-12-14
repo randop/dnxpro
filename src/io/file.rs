@@ -101,11 +101,11 @@ impl BlockingRing {
         Ok(())
     }
 
-    /// `statx` on a path into `out` (raw statx layout, 144 bytes).
+    /// `statx` on a path into `out` (raw statx layout, 256 bytes).
     ///
     /// # Errors
     /// Returns the op error.
-    pub fn statx(&mut self, path: &std::path::Path, out: &mut [u8; 144]) -> Result<(), IoError> {
+    pub fn statx(&mut self, path: &std::path::Path, out: &mut [u8; 256]) -> Result<(), IoError> {
         let mut cpath = path.as_os_str().as_encoded_bytes().to_vec();
         cpath.push(0);
         let cpath: Box<[u8]> = cpath.into_boxed_slice();
@@ -164,27 +164,64 @@ impl BlockingRing {
 
 /// Extracts a `u64` field from a raw statx buffer at the given byte offset.
 #[must_use]
-pub fn statx_u64(buf: &[u8; 144], offset: usize) -> u64 {
+pub fn statx_u64(buf: &[u8], offset: usize) -> u64 {
     let mut tmp = [0u8; 8];
-    if offset + 8 <= buf.len() {
-        tmp.copy_from_slice(&buf[offset..offset + 8]);
+    if let Some(bytes) = buf.get(offset..offset.saturating_add(8)) {
+        tmp.copy_from_slice(bytes);
     }
-    u64::from_le_bytes(tmp)
+    u64::from_ne_bytes(tmp)
 }
 
 /// Extracts the file size (`stx_size`, offset 40 in `struct statx`).
 #[must_use]
-pub fn statx_size(buf: &[u8; 144]) -> u64 {
+pub fn statx_size(buf: &[u8]) -> u64 {
     statx_u64(buf, 40)
 }
 
-/// Extracts the mtime seconds (`stx_mtime.tv_sec`, offset 88).
+/// Extracts the mtime seconds (`stx_mtime.tv_sec`, offset 112).
 #[must_use]
-pub fn statx_mtime_sec(buf: &[u8; 144]) -> u64 {
-    statx_u64(buf, 88)
+pub fn statx_mtime_sec(buf: &[u8]) -> u64 {
+    statx_u64(buf, 112)
 }
 
-const _: () = {
-    // statx layout sanity: stx_mask(4) blksize(4) attributes(8) ... size at 40
-    // (u64), mtime sec at 88 (u64) — see uapi linux/stat.h.
-};
+#[test]
+fn mtime_offset() {
+    let mut buf = [0; 144];
+    buf[112..120].copy_from_slice(&1234u64.to_ne_bytes());
+    assert_eq!(statx_mtime_sec(&buf), 1234);
+}
+
+#[cfg(feature = "server")]
+pub(crate) fn read_bounded(path: &std::path::Path, limit: usize) -> Result<Vec<u8>, IoError> {
+    let mut ring = BlockingRing::new()?;
+    let fd = ring.open(path, libc::O_RDONLY | libc::O_CLOEXEC, 0)?;
+    let mut data = Vec::new();
+    let mut chunk = [0; 4096];
+    let result = (|| {
+        while data.len() < limit {
+            let want = limit.saturating_sub(data.len()).min(chunk.len());
+            let offset = u64::try_from(data.len())
+                .map_err(|_| IoError::Ring("read offset overflow".into()))?;
+            let n = ring.read_at(fd, chunk.split_at_mut(want).0, offset)?;
+            if n == 0 {
+                break;
+            }
+            data.extend_from_slice(
+                chunk
+                    .get(..n)
+                    .ok_or_else(|| IoError::Ring("invalid read length".into()))?,
+            );
+        }
+        Ok(data)
+    })();
+    let closed = ring.close_fd(fd);
+    result.and_then(|bytes| closed.map(|()| bytes))
+}
+#[cfg(feature = "server")]
+pub(crate) fn read_text(path: &std::path::Path) -> Result<String, IoError> {
+    let bytes = read_bounded(path, 1_048_577)?;
+    if bytes.len() > 1_048_576 {
+        return Err(IoError::Ring("config over 1 MiB".into()));
+    }
+    String::from_utf8(bytes).map_err(|_| IoError::Ring("invalid UTF-8".into()))
+}

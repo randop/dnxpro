@@ -104,6 +104,7 @@ struct QueryState {
     client_id: u16,
     /// Deadline timeout slot.
     deadline: Option<SlotId>,
+    sent: Vec<(SocketAddr, usize)>,
     started: Instant,
 }
 
@@ -116,9 +117,10 @@ enum QueryClient {
         addr: SocketAddr,
         /// Listener index that received the query.
         listener: usize,
+        cap: usize,
     },
     /// A TCP DNS connection (index into `conns`).
-    Tcp(usize),
+    Tcp(usize, u64),
     /// A control-plane query (connection fd).
     #[expect(dead_code, reason = "kept for future ctl query routing")]
     Ctl(i32),
@@ -179,10 +181,18 @@ impl DnsApp {
 
         let pool = config.upstream_pool;
         let mut upstreams = Vec::with_capacity(pool);
-        for _ in 0..pool {
-            let family = match config.upstream_servers.first() {
-                Some(addr) => addr.ip(),
-                None => std::net::IpAddr::from([127, 0, 0, 1]),
+        let destinations: Vec<_> = config
+            .upstream_servers
+            .iter()
+            .chain(config.domain_rules.iter().flat_map(|rule| &rule.servers))
+            .collect();
+        let v6 = destinations.iter().any(|s| s.is_ipv6());
+        let v4 = destinations.is_empty() || destinations.iter().any(|s| s.is_ipv4());
+        for idx in 0..pool {
+            let family = if v6 && (!v4 || idx % 2 == 1) {
+                std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+            } else {
+                std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED)
             };
             let socket = UdpSocket::bind(SocketAddr::new(family, 0), 1)?;
             upstreams.push(socket);
@@ -239,9 +249,15 @@ impl DnsApp {
         for socket in app.upstreams.iter_mut() {
             socket.arm(rt, owner, tags::UPSTREAM_RECV)?;
         }
-        app.signals.arm(rt, owner)?;
-        app.storage_event.arm(rt, owner)?;
-        app.ctl.arm(rt, owner)?;
+        if let Err(error) = app
+            .signals
+            .arm(rt, owner)
+            .and_then(|()| app.storage_event.arm(rt, owner))
+            .and_then(|()| app.ctl.arm(rt, owner))
+        {
+            rt.rollback_reads(owner)?;
+            return Err(error);
+        }
         rt.install_handler(owner, Box::new(AppBox(app)));
         Ok(())
     }
@@ -259,9 +275,9 @@ impl DnsApp {
             tags::UPSTREAM_RECV => self.on_upstream_recv(rt, slot, res),
             tags::UPSTREAM_SEND => self.release_upstream_send(slot),
             tags::QUERY_TIMEOUT => self.on_query_timeout(rt, slot, res),
-            tags::TCP_ACCEPT => self.on_tcp_accept(rt, res),
+            tags::TCP_ACCEPT => self.on_tcp_accept(rt, slot, res),
             tcp_tags::TAG_RECV => self.on_tcp_recv(rt, slot, res),
-            tcp_tags::TAG_SEND => self.on_tcp_send(rt, slot),
+            tcp_tags::TAG_SEND => self.on_tcp_send(rt, slot, res),
             tcp_tags::TAG_IDLE => {
                 if let Some(idx) = self
                     .conns
@@ -278,11 +294,12 @@ impl DnsApp {
                     .on_complete(rt, &mut shared, &mut metrics, slot, tag, res);
                 shared.metrics = metrics;
             }
-            crate::io::event::TAG_SIGNAL => self.on_signal(res),
+            crate::io::event::TAG_SIGNAL => self.on_signal(rt, res),
             crate::io::event::TAG_EVENTFD => self.on_storage_event(rt),
             tags::FLUSH_TIMER => self.on_flush_timer(rt, slot),
             _ => {}
         }
+        self.poll_flush(rt);
     }
 
     fn on_udp_recv(&mut self, rt: &mut Reactor, slot: SlotId, res: i32) {
@@ -325,6 +342,7 @@ impl DnsApp {
             QueryClient::Udp {
                 addr: from,
                 listener: listener_idx,
+                cap: 512,
             },
         );
     }
@@ -356,7 +374,7 @@ impl DnsApp {
         }
         let Some(received) = received else { return };
         let Some(from) = received.from else { return };
-        self.handle_upstream_reply(rt, &received.bytes, from);
+        self.handle_upstream_reply(rt, &received.bytes, from, socket_idx);
     }
 
     fn handle_packet(
@@ -428,6 +446,16 @@ impl DnsApp {
             self.respond(rt, &reply, client);
             return;
         }
+        let mut client = client;
+        if let QueryClient::Udp { cap, .. } = &mut client {
+            *cap = usize::from(
+                parsed
+                    .edns_payload()
+                    .unwrap_or(512)
+                    .max(512)
+                    .min(self.shared.borrow().config.edns_udp_max),
+            );
+        }
         self.route_and_answer(rt, parsed, client);
     }
 
@@ -473,29 +501,41 @@ impl DnsApp {
                 }
                 self.respond(rt, &reply, client);
             }
-            Routing::Local => match admin_hit {
+            Routing::NoUpstream => match admin_hit {
                 Some(reply) => self.answer_admin_hit(rt, reply, client),
                 None => {
-                    // bogus-priv reverse miss: never forwarded (that is the
-                    // policy), and silence is not an answer; dnsmasq
-                    // answers NXDOMAIN when no local data exists.
-                    let mut reply = self.reply_shell(&query, Rcode::NxDomain);
-                    reply.flags.is_response = true;
-                    {
-                        let mut shared = self.shared.borrow_mut();
-                        shared.metrics.admitted += 1;
-                        shared.metrics.answered_local += 1;
-                    }
-                    let reply = crate::core::rewrite::post_hook(&reply);
+                    let reply = self.reply_shell(&query, Rcode::Refused);
                     self.respond(rt, &reply, client);
                 }
             },
-            Routing::LocalOnly => match admin_hit {
+            Routing::Local | Routing::LocalOnly => match admin_hit {
                 Some(reply) => self.answer_admin_hit(rt, reply, client),
                 None => {
-                    let mut reply = self.reply_shell(&query, Rcode::NxDomain);
+                    let name = question.name.canonical_dotted();
+                    let (exists, authority) = {
+                        let shared = self.shared.borrow();
+                        (
+                            shared
+                                .cache
+                                .lookup_all(&name)
+                                .iter()
+                                .any(|r| r.class == question.qclass),
+                            shared
+                                .cache
+                                .zone_for(&name)
+                                .is_some_and(|z| z.authoritative),
+                        )
+                    };
+                    let mut reply = self.reply_shell(
+                        &query,
+                        if exists {
+                            Rcode::NoError
+                        } else {
+                            Rcode::NxDomain
+                        },
+                    );
                     reply.flags.is_response = true;
-                    reply.flags.authoritative = true;
+                    reply.flags.authoritative = authority;
                     {
                         let mut shared = self.shared.borrow_mut();
                         shared.metrics.admitted += 1;
@@ -537,8 +577,9 @@ impl DnsApp {
             .lookup_all(&dotted)
             .into_iter()
             .filter(|rr| {
-                rr.rtype == question.qtype
-                    || question.qtype == crate::core::codec::rclass::ANY as u16
+                rr.class == question.qclass
+                    && (rr.rtype == question.qtype
+                        || question.qtype == crate::core::codec::rclass::ANY as u16)
             })
             .collect();
         if hits.is_empty() {
@@ -608,6 +649,7 @@ impl DnsApp {
             txid,
             client_id: query.id,
             deadline: None,
+            sent: Vec::new(),
             started: Instant::now(),
         }) {
             Some(token) => token,
@@ -638,6 +680,10 @@ impl DnsApp {
             if let Some(state) = self.query_of_mut(slot) {
                 state.deadline = Some(deadline_slot);
             }
+        } else {
+            self.queries[slot] = None;
+            self.respond(rt, &self.reply_shell(&query, Rcode::ServFail), client);
+            return;
         }
         {
             let mut shared = self.shared.borrow_mut();
@@ -654,30 +700,33 @@ impl DnsApp {
     }
 
     fn send_upstream(&mut self, rt: &mut Reactor, query_slot: usize, upstream: &SocketAddr) {
-        let Some((txid, dotted, qtype, current)) = self.queries.get(query_slot).and_then(|q| {
-            q.as_ref().map(|state| {
-                (
-                    state.txid,
-                    state.question.name.dotted(),
-                    state.question.qtype,
-                    state.route[state.attempt],
-                )
-            })
-        }) else {
+        let Some(state) = self.queries.get(query_slot).and_then(Option::as_ref) else {
             return;
         };
-        // Random pooled socket per attempt: random source port hardening
-        // (plan section 8.4).
-        let socket_idx = random_index(self.upstreams.len());
+        let query = Message {
+            id: state.txid,
+            question: Some(state.question.clone()),
+            flags: Flags {
+                recursion_desired: true,
+                ..Flags::default()
+            },
+            ..Message::default()
+        };
+        let start = random_index(self.upstreams.len());
+        let Some(socket_idx) = (0..self.upstreams.len())
+            .map(|n| (n + start) % self.upstreams.len())
+            .find(|&idx| self.upstreams[idx].is_ipv6() == upstream.is_ipv6())
+        else {
+            return;
+        };
         let mut wire = Vec::with_capacity(64);
-        let query = Message::query(txid, &dotted, qtype).expect("valid name");
         if query
             .encode(&mut wire, crate::core::codec::MAX_MESSAGE)
             .is_err()
         {
             return;
         }
-        let _ = current;
+
         let Some(post_idx) = self.free_upstream_send() else {
             return;
         };
@@ -698,6 +747,9 @@ impl DnsApp {
                         post.busy = true;
                         post.send_slot = Some(send_slot);
                         post.socket_idx = socket_idx;
+                        if let Some(state) = self.queries[query_slot].as_mut() {
+                            state.sent.push((*upstream, socket_idx));
+                        }
                     }
                     Err(e) => {
                         let shared = self.shared.borrow();
@@ -708,9 +760,15 @@ impl DnsApp {
         }
     }
 
-    fn handle_upstream_reply(&mut self, rt: &mut Reactor, bytes: &[u8], from: SocketAddr) {
+    fn handle_upstream_reply(
+        &mut self,
+        rt: &mut Reactor,
+        bytes: &[u8],
+        from: SocketAddr,
+        socket_idx: usize,
+    ) {
         let parsed = Message::parse(bytes);
-        let reply = match parsed {
+        let mut reply = match parsed {
             Ok(reply) => reply,
             Err(error) => {
                 {
@@ -735,7 +793,8 @@ impl DnsApp {
                 state.txid == reply.id
                     && state.question.name.eq_ignore_case(&question.name)
                     && state.question.qtype == question.qtype
-                    && state.route.contains(&from)
+                    && state.question.qclass == question.qclass
+                    && state.sent.contains(&(from, socket_idx))
             })
         });
         let Some(slot) = matched else {
@@ -760,6 +819,7 @@ impl DnsApp {
             shared.metrics.upstream_replied += 1;
             shared.in_flight = self.in_flight_count();
         }
+        sanitize(&mut reply, &state.question);
         // POST hook (no-op in v1, D-21): upstream answers pass through
         // unchanged; TTLs untouched; nothing is stored (rule 11).
         let reply = crate::core::rewrite::post_hook(&reply);
@@ -773,25 +833,13 @@ impl DnsApp {
         upstream_reply: Message,
     ) {
         match state.client {
-            QueryClient::Udp { addr, listener } => {
-                let mut client_reply = upstream_reply.clone();
+            QueryClient::Udp { .. } | QueryClient::Tcp(..) => {
+                let mut client_reply = upstream_reply;
                 client_reply.id = self.client_id_for(state);
                 client_reply.flags.is_response = true;
                 client_reply.flags.recursion_available = true;
                 client_reply.question = Some(state.question.clone());
-                self.send_udp_reply(rt, listener, addr, &client_reply);
-            }
-            QueryClient::Tcp(conn_idx) => {
-                let mut client_reply = upstream_reply.clone();
-                client_reply.id = self.client_id_for(state);
-                client_reply.flags.is_response = true;
-                client_reply.flags.recursion_available = true;
-                client_reply.question = Some(state.question.clone());
-                if let Some(conn) = self.conns.get_mut(conn_idx).and_then(|c| c.as_mut()) {
-                    if conn.queue_reply(&client_reply).is_ok() {
-                        self.post_tcp_reply(rt, conn_idx);
-                    }
-                }
+                self.respond(rt, &client_reply, state.client);
             }
             QueryClient::Ctl(conn_fd) => {
                 // ctl query replies follow the control-protocol shape.
@@ -857,16 +905,17 @@ impl DnsApp {
         if state.attempt < state.route.len() {
             // Failover: retry on the next upstream within the deadline.
             let next = state.route[state.attempt];
-            self.queries[idx] = Some(state);
             if let Ok(deadline) =
                 rt.arm_timeout(Duration::from_secs(2), tags::QUERY_TIMEOUT, self.owner)
             {
-                if let Some(state) = self.query_of_mut(idx) {
-                    state.deadline = Some(deadline);
-                }
+                state.deadline = Some(deadline);
+                self.queries[idx] = Some(state);
+                self.shared.borrow_mut().in_flight = self.in_flight_count();
+                self.send_upstream(rt, idx, &next);
+                return;
             }
-            self.send_upstream(rt, idx, &next);
-        } else {
+        }
+        {
             // All attempts exhausted: SERVFAIL to the client.
             let mut reply = Message {
                 id: 0,
@@ -880,32 +929,30 @@ impl DnsApp {
                 ..Message::default()
             };
             reply.id = state.client_id;
-            match state.client {
-                QueryClient::Udp { addr, listener } => {
-                    // Echo the client's own id, recorded at admission.
-                    self.send_udp_reply(rt, listener, addr, &reply);
-                }
-                QueryClient::Tcp(conn_idx) => {
-                    if let Some(conn) = self.conns.get_mut(conn_idx).and_then(|c| c.as_mut()) {
-                        if conn.queue_reply(&reply).is_ok() {
-                            self.post_tcp_reply(rt, conn_idx);
-                        }
-                    }
-                }
-                QueryClient::Ctl(_fd) => {}
-            }
+            self.respond(rt, &reply, state.client);
         }
     }
 
     fn respond(&mut self, rt: &mut Reactor, reply: &Message, client: QueryClient) {
         match client {
-            QueryClient::Udp { addr, listener } => {
-                self.send_udp_reply(rt, listener, addr, reply);
+            QueryClient::Udp {
+                addr,
+                listener,
+                cap,
+            } => {
+                self.send_udp_reply(rt, listener, addr, reply, cap);
             }
-            QueryClient::Tcp(conn_idx) => {
-                if let Some(conn) = self.conns.get_mut(conn_idx).and_then(|c| c.as_mut()) {
-                    if conn.queue_reply(reply).is_ok() {
-                        self.post_tcp_reply(rt, conn_idx);
+            QueryClient::Tcp(idx, generation) => {
+                if let Some(conn) = self
+                    .conns
+                    .get_mut(idx)
+                    .and_then(Option::as_mut)
+                    .filter(|c| !c.closing && c.generation == generation)
+                {
+                    if conn.queue_reply(reply).is_err() {
+                        self.close_conn(rt, idx);
+                    } else {
+                        self.post_tcp_reply(rt, idx);
                     }
                 }
             }
@@ -919,20 +966,15 @@ impl DnsApp {
         listener: usize,
         to: SocketAddr,
         reply: &Message,
+        cap: usize,
     ) {
         let post_idx = match self.free_send_idx() {
             Some(idx) => idx,
             None => return,
         };
-        let cap = u32::from(crate::core::codec::UDP_PAYLOAD_DEFAULT) as usize;
+
         let mut wire = Vec::with_capacity(512);
-        if reply
-            .encode(&mut wire, crate::core::codec::MAX_MESSAGE)
-            .is_err()
-        {
-            return;
-        }
-        if wire.len() > cap {
+        if reply.encode(&mut wire, cap).is_err() {
             // Oversized UDP reply: truncate with TC (the client retries
             // over TCP, RFC 7766).
             let mut truncated = reply.clone();
@@ -1025,32 +1067,40 @@ impl DnsApp {
         }
     }
 
-    fn on_tcp_accept(&mut self, rt: &mut Reactor, res: i32) {
-        if res < 0 {
-            return;
-        }
-        let Some(accept) = self.accepts.first() else {
-            let _ = rt.close_fd(res);
+    fn on_tcp_accept(&mut self, rt: &mut Reactor, slot: SlotId, res: i32) {
+        let Some(accept) = self.accepts.iter_mut().find(|a| a.slot() == Some(slot)) else {
+            if res >= 0 {
+                let _ = rt.close_fd(res);
+            }
             return;
         };
         let (fd, peer) = accept.complete(res);
+        if let Err(e) = accept.arm(rt, self.owner, tags::TCP_ACCEPT) {
+            let mut shared = self.shared.borrow_mut();
+            log_error!(shared.log, "TCP accept failed: {e}");
+            shared.request_shutdown();
+        }
         if fd < 0 {
             return;
         }
-        match self.conns.iter().position(|c| c.is_none()) {
+        let Some(peer) = peer.filter(|peer| self.shared.borrow().config.acl_allows(peer.ip()))
+        else {
+            let _ = rt.close_fd(fd);
+            return;
+        };
+        match self.conns.iter().position(Option::is_none) {
             Some(idx) => {
-                let mut conn = TcpDnsConn::new(
-                    fd,
-                    peer.unwrap_or_else(|| {
-                        SocketAddr::new(std::net::IpAddr::from([127, 0, 0, 1]), 0)
-                    }),
-                );
+                let mut conn = TcpDnsConn::new(fd, peer);
+                self.tokens = self.tokens.wrapping_add(1);
+                conn.generation = self.tokens;
                 {
                     let mut shared = self.shared.borrow_mut();
                     shared.metrics.tcp_accepted += 1;
                 }
                 if conn.arm(rt, self.owner).is_ok() {
-                    self.conns[idx] = Some(conn);
+                    if let Some(entry) = self.conns.get_mut(idx) {
+                        *entry = Some(conn);
+                    }
                 } else {
                     let _ = rt.close_fd(fd);
                 }
@@ -1069,6 +1119,13 @@ impl DnsApp {
         else {
             return;
         };
+        if let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) {
+            conn.recv_slot = None;
+            if conn.closing {
+                self.close_conn(rt, idx);
+                return;
+            }
+        }
         if res <= 0 {
             self.close_conn(rt, idx);
             return;
@@ -1083,6 +1140,9 @@ impl DnsApp {
                 .arm(rt, conn.fd, 4096, self.owner, tcp_tags::TAG_RECV)
             {
                 conn.recv_slot = Some(new_slot);
+            } else {
+                self.close_conn(rt, idx);
+                return;
             }
             data
         };
@@ -1090,38 +1150,67 @@ impl DnsApp {
             return;
         };
         let peer = conn.peer;
-        match conn.feed(&data) {
-            Ok(Some(message)) => {
-                // TCP framing done; run the pipeline with the connection
-                // as the client.
-                self.handle_packet(rt, &data_for_message(&message), peer, QueryClient::Tcp(idx));
-                // Idle deadline refresh.
-                if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) {
-                    if let Some(old) = conn.idle_slot.take() {
-                        let _ = rt.cancel(old);
-                    }
-                    if let Ok(sl) =
-                        rt.arm_timeout(crate::io::timer::CONN_IDLE, tcp_tags::TAG_IDLE, self.owner)
-                    {
-                        conn.idle_slot = Some(sl);
+        let generation = conn.generation;
+        let mut input = data.as_slice();
+        loop {
+            let Some(conn) = self
+                .conns
+                .get_mut(idx)
+                .and_then(Option::as_mut)
+                .filter(|c| !c.closing && c.generation == generation)
+            else {
+                return;
+            };
+            let frame = conn.feed(input);
+            input = &[];
+            match frame {
+                Ok(Some(message)) => {
+                    // TCP framing done; run the pipeline with the connection
+                    // as the client.
+                    self.handle_packet(
+                        rt,
+                        &data_for_message(&message),
+                        peer,
+                        QueryClient::Tcp(idx, generation),
+                    );
+                    // Idle deadline refresh.
+                    if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) {
+                        if let Some(old) = conn.idle_slot.take() {
+                            let _ = rt.cancel(old);
+                        }
+                        if let Ok(sl) = rt.arm_timeout(
+                            crate::io::timer::CONN_IDLE,
+                            tcp_tags::TAG_IDLE,
+                            self.owner,
+                        ) {
+                            conn.idle_slot = Some(sl);
+                        }
                     }
                 }
+                Ok(None) => break,
+                Err(_) => {
+                    self.close_conn(rt, idx);
+                    break;
+                }
             }
-            Ok(None) => {}
-            Err(_) => self.close_conn(rt, idx),
         }
     }
 
-    fn on_tcp_send(&mut self, rt: &mut Reactor, slot: SlotId) {
+    fn on_tcp_send(&mut self, rt: &mut Reactor, slot: SlotId, res: i32) {
         let Some(idx) = self
             .conns
             .iter()
-            .position(|c| c.as_ref().is_some_and(|conn| conn.send_slot == Some(slot)))
+            .position(|c| c.as_ref().is_some_and(|c| c.send_slot == Some(slot)))
         else {
             return;
         };
-        if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) {
+        if let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) {
+            conn.send_slot = None;
             conn.writing = false;
+            if conn.closing || res <= 0 {
+                self.close_conn(rt, idx);
+                return;
+            }
         }
         self.post_tcp_reply(rt, idx);
     }
@@ -1130,10 +1219,10 @@ impl DnsApp {
         let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.as_mut()) else {
             return;
         };
-        if conn.writing {
+        if conn.closing || conn.writing {
             return;
         }
-        let Some(reply) = conn.pending.take() else {
+        let Some(reply) = conn.pending.pop_front() else {
             return;
         };
         match conn
@@ -1149,15 +1238,36 @@ impl DnsApp {
     }
 
     fn close_conn(&mut self, rt: &mut Reactor, idx: usize) {
-        if let Some(conn) = self.conns.get_mut(idx).and_then(|c| c.take()) {
-            if let Some(idle) = conn.idle_slot {
-                let _ = rt.cancel(idle);
+        let Some(conn) = self.conns.get_mut(idx).and_then(Option::as_mut) else {
+            return;
+        };
+        if !conn.closing {
+            conn.closing = true;
+            for slot in [conn.idle_slot.take(), conn.recv_slot, conn.send_slot]
+                .into_iter()
+                .flatten()
+            {
+                let _ = rt.cancel(slot);
             }
+            for query in &mut self.queries {
+                if query.as_ref().is_some_and(
+                    |q| matches!(q.client,QueryClient::Tcp(i,g) if i==idx&&g==conn.generation),
+                ) {
+                    if let Some(timer) = query.take().and_then(|q| q.deadline) {
+                        let _ = rt.cancel(timer);
+                    }
+                }
+            }
+        }
+        if conn.recv_slot.is_none() && conn.send_slot.is_none() {
             let _ = rt.close_fd(conn.fd);
+            if let Some(entry) = self.conns.get_mut(idx) {
+                *entry = None;
+            }
         }
     }
 
-    fn on_signal(&mut self, res: i32) {
+    fn on_signal(&mut self, rt: &mut Reactor, res: i32) {
         if res < 0 {
             return;
         }
@@ -1166,7 +1276,7 @@ impl DnsApp {
         match signo {
             libc::SIGTERM | libc::SIGINT => {
                 log_info!(shared.log, "signal {signo}: shutting down");
-                self.running = false;
+                shared.request_shutdown();
             }
             libc::SIGHUP => {
                 if let Err(error) = shared.reload_config() {
@@ -1180,7 +1290,12 @@ impl DnsApp {
             }
             _ => {}
         }
-        let _ = &res;
+        if !shared.shutdown_requested() {
+            if let Err(e) = self.signals.arm(rt, self.owner) {
+                log_error!(shared.log, "signal arm failed: {e}");
+                shared.request_shutdown();
+            }
+        }
     }
 
     fn on_storage_event(&mut self, rt: &mut Reactor) {
@@ -1195,63 +1310,85 @@ impl DnsApp {
             shared.storage.drain_completions()
         };
         for completion in completions {
-            let parked: Vec<ParkedReply> = {
-                let mut shared = self.shared.borrow_mut();
-                shared.apply_completion(completion)
-            };
-            for park in parked {
-                let response = crate::core::control::parked_reply(park.request_id, park.kind);
-                self.ctl.send_deferred(rt, park.conn_fd, &response);
-            }
-        }
-        // Group-window timer maintenance: arm while a batch is pending.
-        if self.flush_timer.is_none() {
-            let pending = self.shared.borrow().pending().is_some();
-            if pending {
-                if let Ok(slot) =
-                    rt.arm_timeout(Duration::from_millis(260), tags::FLUSH_TIMER, self.owner)
-                {
-                    self.flush_timer = Some(slot);
-                }
-            }
+            let result = self.shared.borrow_mut().apply_completion(completion);
+            self.answer_batch(rt, result);
         }
     }
-
+    fn answer_batch(
+        &mut self,
+        rt: &mut Reactor,
+        (parked, code): (Vec<ParkedReply>, crate::proto::control::Code),
+    ) {
+        for park in parked {
+            let response = match code {
+                crate::proto::control::Code::OK => {
+                    crate::core::control::parked_reply(park.request_id, park.kind)
+                }
+                crate::proto::control::Code::UNAVAILABLE => crate::proto::control::err(
+                    park.request_id,
+                    code,
+                    "committed but not visible; cache rebuild failed",
+                ),
+                _ => crate::proto::control::err(park.request_id, code, "commit failed"),
+            };
+            self.ctl.send_deferred(rt, &park, &response);
+        }
+    }
+    fn submit_batch(&mut self, rt: &mut Reactor) {
+        let rejected = {
+            let mut shared = self.shared.borrow_mut();
+            if let Err(e) = shared.flush_pending() {
+                log_error!(shared.log, "commit rejected: {e}");
+                shared.reject_pending()
+            } else {
+                Vec::new()
+            }
+        };
+        self.answer_batch(
+            rt,
+            (rejected, crate::proto::control::Code::RESOURCE_EXHAUSTED),
+        );
+    }
     fn on_flush_timer(&mut self, rt: &mut Reactor, slot: SlotId) {
+        if self.flush_timer != Some(slot) {
+            return;
+        }
         self.flush_timer = None;
-        let pending = self.shared.borrow().pending().is_some();
-        if pending {
-            let result = {
-                let mut shared = self.shared.borrow_mut();
-                shared.flush_pending()
-            };
-            if let Err(error) = result {
-                #[expect(unused_mut, reason = "MutexGuard passed to log_error macro")]
-                let mut shared = self.shared.borrow_mut();
-                log_error!(shared.log, "flush pending failed: {error}");
-            }
-            // Re-arm while anything remains parked (safety net for late
-            // arrivals between the timer and the completion).
-            let parked_left = self.shared.borrow().pending().is_some();
-            if parked_left {
-                if let Ok(new_slot) =
-                    rt.arm_timeout(Duration::from_millis(300), tags::FLUSH_TIMER, self.owner)
-                {
-                    self.flush_timer = Some(new_slot);
+        if self.shared.borrow().needs_publish() {
+            let result = self.shared.borrow_mut().retry_publish();
+            self.answer_batch(rt, result);
+        }
+        self.submit_batch(rt);
+    }
+    fn poll_flush(&mut self, rt: &mut Reactor) {
+        let (shutdown, busy, pending, retry) = {
+            let shared = self.shared.borrow();
+            (
+                shared.shutdown_requested(),
+                shared.busy(),
+                shared.pending().is_some_and(|p| !p.batch.is_empty()),
+                shared.needs_publish(),
+            )
+        };
+        if shutdown && !busy && pending {
+            self.submit_batch(rt);
+        } else if self.flush_timer.is_none() && ((!busy && pending) || (busy && retry)) {
+            match rt.arm_timeout(FLUSH_WINDOW, tags::FLUSH_TIMER, self.owner) {
+                Ok(slot) => self.flush_timer = Some(slot),
+                Err(_) => {
+                    if retry {
+                        let result = self.shared.borrow_mut().retry_publish();
+                        self.answer_batch(rt, result);
+                    }
+                    self.submit_batch(rt);
                 }
             }
         }
-        let _ = slot;
-    }
-
-    /// Pooled-reply helper used by the run loop to flush the group window.
-    pub fn poll_flush(&mut self, rt: &mut Reactor) {
-        if self.flush_timer.is_none() && self.shared.borrow().pending().is_some() {
-            if let Ok(slot) =
-                rt.arm_timeout(Duration::from_millis(260), tags::FLUSH_TIMER, self.owner)
-            {
-                self.flush_timer = Some(slot);
-            }
+        if shutdown {
+            let mut shared = self.shared.borrow_mut();
+            shared.drained = !shared.busy()
+                && shared.pending().is_none_or(|p| p.batch.is_empty())
+                && !self.ctl.has_output();
         }
     }
 
@@ -1305,4 +1442,58 @@ fn random_index(bound: usize) -> usize {
         return usize::from(value) % bound;
     }
     0
+}
+
+// Follow only reachable aliases, and accept authority records for ancestors.
+fn sanitize(reply: &mut Message, q: &codec::Question) {
+    use std::collections::{BTreeMap, BTreeSet};
+    let name = q.name.canonical_dotted();
+    let mut allowed = BTreeSet::from([name.clone()]);
+    for _ in 0..16 {
+        let before = allowed.len();
+        for rr in &reply.answers {
+            if let RData::Cname(target) = &rr.rdata {
+                if rr.rclass == q.qclass && allowed.contains(&rr.name.canonical_dotted()) {
+                    allowed.insert(target.canonical_dotted());
+                }
+            }
+        }
+        if allowed.len() == before {
+            break;
+        }
+    }
+    let mut sets = BTreeMap::new();
+    let mut bounded = |rr: &codec::ResourceRecord| {
+        let key = (rr.name.canonical_dotted(), rr.rtype, rr.rclass);
+        if sets.len() >= 64 && !sets.contains_key(&key) {
+            return false;
+        }
+        let n = sets.entry(key).or_insert(0usize);
+        *n = n.saturating_add(1);
+        *n <= 32
+    };
+    reply.answers.retain(|rr| {
+        rr.rclass == q.qclass
+            && allowed.contains(&rr.name.canonical_dotted())
+            && (q.qtype == 255
+                || rr.rtype == q.qtype
+                || rr.rtype == codec::rtype::CNAME
+                || rr.rtype == 46)
+            && bounded(rr)
+    });
+    reply.authorities.retain(|rr| {
+        let owner = rr.name.canonical_dotted();
+        rr.rclass == q.qclass
+            && matches!(rr.rtype, 2 | 6 | 43 | 46 | 47 | 50)
+            && (owner.is_empty()
+                || owner == name
+                || name.strip_suffix(&owner).is_some_and(|p| p.ends_with('.')))
+            && bounded(rr)
+    });
+    let mut opt = false;
+    reply.additionals.retain(|rr| {
+        let keep = !opt && rr.rtype == codec::rtype::OPT && rr.name.label_count() == 0;
+        opt |= keep;
+        keep
+    });
 }

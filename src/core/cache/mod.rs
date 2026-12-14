@@ -102,6 +102,33 @@ impl AdminCache {
         snapshot: &crate::storage::Snapshot,
         locals: Vec<LocalRecord>,
     ) -> Result<Self, CacheError> {
+        let mut rows = locals.len();
+        let mut bytes = 0usize;
+        for z in &snapshot.zones {
+            bytes = bytes
+                .saturating_add(size_of::<ZoneEntry>())
+                .saturating_add(z.canonical_apex_wire.len());
+        }
+        // The replacement clones these byte slices at their logical lengths;
+        // moved local buffers below retain their original spare capacity.
+        for (name, _, _, value) in &snapshot.rrsets {
+            for data in &value.canonical_rdata {
+                rows = rows.saturating_add(1);
+                bytes = bytes.saturating_add(name.len()).saturating_add(data.len());
+            }
+        }
+        for local in &locals {
+            bytes = bytes
+                .saturating_add(local.name.capacity())
+                .saturating_add(local.rdata.capacity());
+        }
+        bytes = bytes.saturating_add(rows.saturating_mul(size_of::<AdminRrset>()));
+        if bytes > CACHE_CAP {
+            return Err(CacheError::OverCap {
+                size: bytes,
+                cap: CACHE_CAP,
+            });
+        }
         let mut zones: Vec<ZoneEntry> = snapshot
             .zones
             .iter()
@@ -122,7 +149,7 @@ impl AdminCache {
                 .then_with(|| a.zone.cmp(&b.zone))
         });
 
-        let mut records: Vec<AdminRrset> = Vec::with_capacity(snapshot.rrsets.len());
+        let mut records: Vec<AdminRrset> = Vec::with_capacity(rows);
         for (name, rtype, class, value) in &snapshot.rrsets {
             // A stored RRset carries N canonical rdata elements (plan 9.3);
             // each becomes one index row — one DNS RR per rdata.
@@ -148,19 +175,13 @@ impl AdminCache {
                 rdata: local.rdata,
             });
         }
-        records.sort_by(|a, b| a.name.cmp(&b.name).then(a.rtype.cmp(&b.rtype)));
+        records.sort_by(|a, b| {
+            a.name
+                .cmp(&b.name)
+                .then(a.rtype.cmp(&b.rtype))
+                .then(a.class.cmp(&b.class))
+        });
 
-        let bytes = records
-            .iter()
-            .map(|r| r.name.len() + r.rdata.len() + 32)
-            .sum::<usize>()
-            + zones.iter().map(|z| z.zone.len() + 24).sum::<usize>();
-        if bytes > CACHE_CAP {
-            return Err(CacheError::OverCap {
-                size: bytes,
-                cap: CACHE_CAP,
-            });
-        }
         Ok(AdminCache {
             zones,
             records,

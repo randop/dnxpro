@@ -18,7 +18,7 @@ pub struct Args {
 }
 
 /// Flags that carry no value.
-const VALUELESS: [&str; 1] = ["authoritative"];
+const VALUELESS: [&str; 2] = ["authoritative", "lenient"];
 
 /// Parses argv (without the program name).
 ///
@@ -50,10 +50,10 @@ pub fn parse(argv: &[String]) -> Result<Args, String> {
             pending_flag = Some(long.to_owned());
             continue;
         }
-        if out.subcommand.is_none() && out.positionals.is_empty() && out.command == *arg {
-            continue;
-        }
-        if out.subcommand.is_none() && out.positionals.is_empty() {
+        if !matches!(out.command.as_str(), "query" | "import-dnsmasq")
+            && out.subcommand.is_none()
+            && out.positionals.is_empty()
+        {
             out.subcommand = Some(arg.clone());
             continue;
         }
@@ -81,6 +81,15 @@ mod tests {
         assert_eq!(args.subcommand.as_deref(), Some("put"));
         assert_eq!(args.positionals.len(), 3, "name type value");
         assert_eq!(args.flags.get("ttl").map(String::as_str), Some("300"));
+    }
+
+    #[test]
+    fn positional_commands_keep_their_first_argument() {
+        let query = parse(&words("query query AAAA")).expect("query");
+        assert_eq!(query.positionals, ["query", "AAAA"]);
+        let import = parse(&words("import-dnsmasq --lenient dnsmasq.conf")).expect("import");
+        assert!(import.subcommand.is_none());
+        assert_eq!(import.positionals, ["dnsmasq.conf"]);
     }
 
     #[test]
