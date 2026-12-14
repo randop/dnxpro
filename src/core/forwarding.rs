@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::sync::atomic::{AtomicU64, Ordering};
+
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -194,12 +194,24 @@ impl Forwarder {
     /// Returns a configuration error when a domain suffix or server is
     /// invalid.
     pub fn new(config: &Config) -> Result<Self, String> {
+        const MAX_ENDPOINTS: usize = 64;
+        let configured = config.forward.upstreams.len()
+            + config
+                .forward
+                .domains
+                .iter()
+                .map(|d| d.servers.len())
+                .sum::<usize>();
+        if configured > MAX_ENDPOINTS {
+            return Err("too many upstream endpoints".into());
+        }
+        let mut remaining = MAX_ENDPOINTS - configured;
         let mut specs: Vec<UpstreamSpec> = Vec::new();
         for text in &config.forward.upstreams {
             specs.push(crate::core::config::parse_upstream(text).map_err(|err| err.to_string())?);
         }
         if !config.forward.resolv_file.trim().is_empty() {
-            match std::fs::read_to_string(&config.forward.resolv_file) {
+            match crate::io::read_text(config.forward.resolv_file.as_ref(), 65536) {
                 Ok(text) => {
                     for line in text.lines() {
                         let line = line.split('#').next().unwrap_or("").trim();
@@ -207,12 +219,16 @@ impl Forwarder {
                             let server = server.trim();
                             if !server.is_empty() {
                                 if let Ok(spec) = crate::core::config::parse_upstream(server) {
+                                    remaining = remaining
+                                        .checked_sub(1)
+                                        .ok_or("too many upstream endpoints")?;
                                     specs.push(spec);
                                 }
                             }
                         }
                     }
                 }
+                Err(err) if err.kind() == io::ErrorKind::InvalidData => return Err(err.to_string()),
                 Err(err) => {
                     log::warn!(
                         "forward.resolv_file {} could not be read: {err}",
@@ -223,11 +239,14 @@ impl Forwarder {
         }
 
         let mut by_spec: BTreeMap<String, Arc<Upstream>> = BTreeMap::new();
+        let mut upstreams = Vec::new();
         for spec in specs {
             let key = spec.to_string();
-            by_spec
-                .entry(key)
-                .or_insert_with(|| Arc::new(Upstream::new(spec)));
+            by_spec.entry(key).or_insert_with(|| {
+                let u = Arc::new(Upstream::new(spec));
+                upstreams.push(Arc::clone(&u));
+                u
+            });
         }
 
         let mut domains = Vec::new();
@@ -257,7 +276,6 @@ impl Forwarder {
                 .then_with(|| left.suffix.cmp(&right.suffix))
         });
 
-        let upstreams: Vec<Arc<Upstream>> = by_spec.into_values().collect();
         Ok(Self {
             mode: config.forward.mode,
             timeout: Duration::from_millis(u64::from(config.forward.timeout_ms)),
@@ -349,7 +367,10 @@ impl Forwarder {
             let budget = remaining / attempts_left;
             upstream.note_query();
             let started = Instant::now();
-            match exchange(upstream.address, query, budget, self.tcp_fallback) {
+            let id = random_id().map_err(|e| ForwardError::NoAnswer {
+                detail: e.to_string(),
+            })?;
+            match exchange(upstream.address, query, budget, self.tcp_fallback, id) {
                 Ok(response) => {
                     let elapsed = started.elapsed();
                     match response.header.rcode {
@@ -399,91 +420,94 @@ impl Forwarder {
         query: &Message,
         deadline: Instant,
     ) -> Result<Forwarded, ForwardError> {
-        let mut sockets: Vec<(Arc<Upstream>, UdpSocket, Instant)> = Vec::new();
-        let id = random_id();
-        let mut outbound = query.clone();
-        outbound.header.id = id;
-        let bytes = codec::serialize(&outbound, codec::MAX_MESSAGE_BYTES).map_err(|err| {
-            ForwardError::NoAnswer {
-                detail: err.to_string(),
-            }
-        })?;
+        let mut sockets = Vec::new();
+        let problem = |e: io::Error| ForwardError::NoAnswer {
+            detail: e.to_string(),
+        };
         for upstream in servers {
-            let Some(address) = upstream.address else {
+            let mut outbound = query.clone();
+            outbound.header.id = random_id().map_err(problem)?;
+            let bytes = codec::serialize(&outbound, codec::MAX_MESSAGE_BYTES).map_err(|e| {
+                ForwardError::NoAnswer {
+                    detail: e.to_string(),
+                }
+            })?;
+            let Some(addr) = upstream.address else {
                 upstream.note_failure(false);
                 continue;
             };
-            let Ok(socket) = connected_udp(address) else {
+            let Ok(socket) = connected_udp(addr) else {
                 upstream.note_failure(false);
                 continue;
             };
+            socket.set_nonblocking(true).map_err(problem)?;
+            upstream.note_query();
             if socket.send(&bytes).is_err() {
                 upstream.note_failure(false);
                 continue;
             }
-            upstream.note_query();
-            sockets.push((Arc::clone(upstream), socket, Instant::now()));
+            sockets.push((upstream, socket, Instant::now(), outbound, bytes, addr));
         }
-        if sockets.is_empty() {
-            return Err(ForwardError::NoAnswer {
-                detail: "no reachable upstream".to_owned(),
-            });
-        }
-        let mut last_detail = String::from("no reply");
-        while Instant::now() < deadline {
-            for (upstream, socket, started) in &sockets {
-                let remaining = deadline.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    break;
-                }
-                let _ = socket.set_read_timeout(Some(remaining.min(Duration::from_millis(50))));
-                let mut buffer = [0u8; 4096];
-                match socket.recv(&mut buffer) {
-                    Ok(length) => match validate_reply(&buffer[..length], &outbound) {
-                        Ok(response) => {
-                            let elapsed = started.elapsed();
-                            if matches!(response.header.rcode, 2 | 5) {
-                                upstream.note_failure(false);
-                                last_detail = format!(
-                                    "{} returned rcode {}",
-                                    upstream.spec_string(),
-                                    response.header.rcode
-                                );
-                                continue;
-                            }
-                            upstream.note_success(elapsed);
-                            return Ok(Forwarded {
-                                response: finalize(query, response),
-                                upstream: upstream.spec_string(),
-                                elapsed,
-                            });
+        let mut detail = String::from("no reply");
+        let mut buffer = [0; 65535];
+        while !sockets.is_empty() && Instant::now() < deadline {
+            let ready = match crate::io::ring::ready(sockets.iter().map(|s| &s.1), deadline) {
+                Ok(v) => v,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+                Err(e) => return Err(problem(e)),
+            };
+            for i in ready.into_iter().rev() {
+                let (upstream, socket, started, outbound, bytes, addr) = &sockets[i];
+                let result = match socket.recv(&mut buffer) {
+                    Ok(n) => match validate_reply(&buffer[..n], outbound) {
+                        Err(e) => {
+                            detail = e.to_string();
+                            continue;
                         }
-                        Err(err) => {
-                            last_detail = format!("{}: {err}", upstream.spec_string());
+                        Ok(reply) if reply.header.tc && self.tcp_fallback => {
+                            exchange_tcp(*addr, bytes, outbound, deadline)
                         }
+                        Ok(reply) => Ok(reply),
                     },
-                    Err(err)
+                    Err(e)
                         if matches!(
-                            err.kind(),
-                            io::ErrorKind::WouldBlock
-                                | io::ErrorKind::TimedOut
-                                | io::ErrorKind::Interrupted
-                        ) => {}
-                    Err(err) => {
+                            e.kind(),
+                            io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted
+                        ) =>
+                    {
+                        continue
+                    }
+                    Err(e) => Err(e),
+                };
+                match result {
+                    Ok(reply) if !matches!(reply.header.rcode, 2 | 5) => {
+                        let elapsed = started.elapsed();
+                        upstream.note_success(elapsed);
+                        return Ok(Forwarded {
+                            response: finalize(query, reply),
+                            upstream: upstream.spec_string(),
+                            elapsed,
+                        });
+                    }
+                    Ok(reply) => {
                         upstream.note_failure(false);
-                        last_detail = format!("{}: {err}", upstream.spec_string());
+                        detail = format!("rcode {}", reply.header.rcode)
+                    }
+                    Err(e) => {
+                        upstream.note_failure(matches!(
+                            e.kind(),
+                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                        ));
+                        detail = e.to_string()
                     }
                 }
+                sockets.remove(i);
             }
         }
-        for (upstream, _, _) in &sockets {
-            if upstream.health().consecutive_failures == 0 {
-                upstream.note_failure(true);
-            }
+        for (upstream, ..) in sockets {
+            upstream.note_failure(true)
         }
-        Err(ForwardError::NoAnswer {
-            detail: last_detail,
-        })
+        Err(ForwardError::NoAnswer { detail })
     }
 }
 
@@ -511,6 +535,7 @@ fn exchange(
     query: &Message,
     budget: Duration,
     tcp_fallback: bool,
+    id: u16,
 ) -> Result<Message, ExchangeError> {
     let Some(address) = address else {
         return Err(ExchangeError::Io(io::Error::new(
@@ -519,7 +544,7 @@ fn exchange(
         )));
     };
     let mut outbound = query.clone();
-    outbound.header.id = random_id();
+    outbound.header.id = id;
     let bytes = codec::serialize(&outbound, codec::MAX_MESSAGE_BYTES)
         .map_err(|err| ExchangeError::Encode(err.to_string()))?;
     let started = Instant::now();
@@ -540,7 +565,8 @@ fn exchange(
             Ok(length) => match validate_reply(&buffer[..length], &outbound) {
                 Ok(response) => {
                     if response.header.tc && tcp_fallback {
-                        return exchange_tcp(address, &bytes, deadline).map_err(ExchangeError::Io);
+                        return exchange_tcp(address, &bytes, &outbound, deadline)
+                            .map_err(ExchangeError::Io);
                     }
                     return Ok(response);
                 }
@@ -568,15 +594,19 @@ fn exchange(
     }
 }
 
-fn exchange_tcp(address: SocketAddr, query: &[u8], deadline: Instant) -> io::Result<Message> {
+fn exchange_tcp(
+    address: SocketAddr,
+    query: &[u8],
+    outbound: &Message,
+    deadline: Instant,
+) -> io::Result<Message> {
     use std::io::{Read, Write};
     let remaining = deadline.saturating_duration_since(Instant::now());
     if remaining.is_zero() {
         return Err(io::Error::new(io::ErrorKind::TimedOut, "TCP fallback"));
     }
-    let mut stream = TcpStream::connect_timeout(&address, remaining)?;
-    stream.set_read_timeout(Some(remaining))?;
-    stream.set_write_timeout(Some(remaining))?;
+    let mut stream =
+        crate::io::ring::Timed(TcpStream::connect_timeout(&address, remaining)?, deadline);
     let mut frame = Vec::with_capacity(query.len() + 2);
     let length = u16::try_from(query.len())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "query too large"))?;
@@ -587,7 +617,7 @@ fn exchange_tcp(address: SocketAddr, query: &[u8], deadline: Instant) -> io::Res
     stream.read_exact(&mut length_bytes)?;
     let mut response = vec![0u8; usize::from(u16::from_be_bytes(length_bytes))];
     stream.read_exact(&mut response)?;
-    codec::parse(&response)
+    validate_reply(&response, outbound)
         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))
 }
 
@@ -617,7 +647,8 @@ fn validate_reply(bytes: &[u8], query: &Message) -> Result<Message, ExchangeErro
     }
     let expected = &query.questions[0];
     let actual = &response.questions[0];
-    if expected.name != actual.name
+    if expected.name.label_count() != actual.name.label_count()
+        || !expected.name.is_subdomain_of(&actual.name)
         || expected.qtype != actual.qtype
         || expected.qclass != actual.qclass
     {
@@ -636,6 +667,7 @@ fn finalize(query: &Message, mut response: Message) -> Message {
     response
         .additional
         .retain(|record| record.rtype == codec::rtype::OPT);
+    response.echo_opt(query, u16::MAX);
     response
 }
 
@@ -649,17 +681,11 @@ fn resolve_spec(spec: &UpstreamSpec) -> Option<SocketAddr> {
         .and_then(|mut addrs| addrs.next())
 }
 
-/// Random 16-bit transaction ID. A deterministic fallback is used only if the
-/// kernel random source fails, which turns the failure into telemetry rather
-/// than a panic on the query path.
-pub fn random_id() -> u16 {
-    static FALLBACK: AtomicU64 = AtomicU64::new(0x9e37_79b9_7f4a_7c15);
-    let mut bytes = [0u8; 2];
-    if getrandom::fill(&mut bytes).is_ok() {
-        return u16::from_ne_bytes(bytes);
-    }
-    let value = FALLBACK.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed);
-    u16::try_from(value & 0xffff).unwrap_or(0)
+/// Draw a fresh DNS transaction ID, failing closed on entropy failure.
+pub fn random_id() -> io::Result<u16> {
+    let mut bytes = [0; 2];
+    getrandom::fill(&mut bytes).map_err(|_| io::Error::other("random source unavailable"))?;
+    Ok(u16::from_ne_bytes(bytes))
 }
 
 #[cfg(test)]
@@ -770,7 +796,7 @@ path = "/tmp/dnxpro-forward-test"
     fn transaction_ids_are_not_constant() {
         let mut seen = std::collections::BTreeSet::new();
         for _ in 0..64 {
-            seen.insert(random_id());
+            seen.insert(random_id().expect("entropy"));
         }
         assert!(seen.len() > 32);
     }
@@ -789,7 +815,7 @@ path = "/tmp/dnxpro-forward-test"
             let mut buffer = [0u8; 4096];
             while seen < 2 {
                 let Ok((length, peer)) = socket.recv_from(&mut buffer) else {
-                    return;
+                    return seen;
                 };
                 let request = codec::parse(&buffer[..length]).expect("parse");
                 seen += 1;
@@ -797,6 +823,7 @@ path = "/tmp/dnxpro-forward-test"
                 let bytes = codec::serialize(&response, 4096).expect("serialize");
                 let _ = socket.send_to(&bytes, peer);
             }
+            seen
         });
         let forwarder = Forwarder::new(&config(
             &[format!("127.0.0.1#{}", address.port())],
@@ -805,6 +832,6 @@ path = "/tmp/dnxpro-forward-test"
         .expect("forwarder");
         forwarder.resolve(&query()).expect("first");
         forwarder.resolve(&query()).expect("second");
-        handle.join().expect("join");
+        assert_eq!(handle.join().expect("join"), 2);
     }
 }

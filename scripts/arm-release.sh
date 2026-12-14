@@ -6,13 +6,16 @@ set -eu
 cd "$(dirname "$0")/.."
 
 echo "==> io_uring ABI gate"
-REQUIRE_ARM_ABI="${REQUIRE_ARM_ABI:-0}" scripts/check-io-uring-abi.sh
+REQUIRE_ARM_ABI=1 scripts/check-io-uring-abi.sh
 
 if ! command -v armv7l-linux-musleabihf-gcc >/dev/null 2>&1; then
     echo "ERROR: armv7l-linux-musleabihf-gcc not in PATH." >&2
     echo "Run scripts/bootstrap-arm-musl.sh and add its bin/ directory to PATH." >&2
     exit 1
 fi
+
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="--cfg io_uring_skip_arch_check"
+if [ "$#" -gt 0 ]; then exec cargo "$@"; fi
 
 echo "==> cargo build --release --target armv7-unknown-linux-musleabihf"
 cargo build --release --target armv7-unknown-linux-musleabihf

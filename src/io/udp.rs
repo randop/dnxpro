@@ -7,7 +7,7 @@
 //! allocated descriptor that is reclaimed exactly when its CQE is reaped.
 //!
 //! A worker that finishes a query sends the response bytes over a channel and
-//! writes to an `eventfd`; the eventfd is armed with a ring `READ`, so the ring
+//! writes to an `eventfd`; the eventfd is armed with a ring `POLL_ADD`, so the ring
 //! thread sleeps in `io_uring_enter` and wakes as soon as a response exists.
 //! This keeps the reactor free of polling and timers.
 //!
@@ -25,7 +25,7 @@ use std::mem::size_of;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::mpsc::{self, Receiver, SyncSender};
 use std::sync::Arc;
 
 use io_uring::opcode;
@@ -35,6 +35,8 @@ use libc::{c_int, socklen_t};
 
 /// Maximum UDP payload the reactor will read.
 const MAX_UDP_BYTES: usize = 65_535;
+const CANCEL_RECV: u64 = 1 << 61;
+const CANCEL_WAKE: u64 = 1 << 60;
 const RECV_TOKEN: u64 = 1 << 63;
 const WAKE_TOKEN: u64 = 1 << 62;
 
@@ -50,7 +52,7 @@ pub struct Outbound {
 #[derive(Clone)]
 pub struct Reply {
     peer: SocketAddr,
-    tx: Sender<Outbound>,
+    tx: SyncSender<Outbound>,
     wake: Arc<EventFd>,
 }
 
@@ -63,7 +65,7 @@ impl Reply {
         }
         if self
             .tx
-            .send(Outbound {
+            .try_send(Outbound {
                 peer: self.peer,
                 bytes,
             })
@@ -216,10 +218,10 @@ pub struct UdpReactor {
         reason = "heap boxes keep each slot allocation stable while its msghdr points into it"
     )]
     slots: Vec<Box<ReceiveSlot>>,
-    outbound_tx: Sender<Outbound>,
+    outbound_tx: SyncSender<Outbound>,
     outbound_rx: Receiver<Outbound>,
     wake: Arc<EventFd>,
-    wake_buffer: Box<[u8; 8]>,
+
     stopped: Arc<std::sync::atomic::AtomicBool>,
     dispatcher: Arc<dyn Dispatcher>,
     pending_receives: usize,
@@ -240,9 +242,9 @@ impl UdpReactor {
         dispatcher: Arc<dyn Dispatcher>,
     ) -> io::Result<(Self, Waker)> {
         let slots = slots.clamp(1, 64);
-        let ring = IoUring::new(64)?;
+        let ring = IoUring::new(128)?;
         let wake = Arc::new(EventFd::new()?);
-        let (outbound_tx, outbound_rx) = mpsc::channel();
+        let (outbound_tx, outbound_rx) = mpsc::sync_channel(64);
         let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
         Ok((
             Self {
@@ -252,7 +254,7 @@ impl UdpReactor {
                 outbound_tx,
                 outbound_rx,
                 wake: wake.clone(),
-                wake_buffer: Box::new([0u8; 8]),
+
                 stopped: stopped.clone(),
                 dispatcher,
                 pending_receives: 0,
@@ -273,19 +275,34 @@ impl UdpReactor {
     /// # Errors
     /// Returns a fatal ring submission error.
     pub fn run(mut self) -> io::Result<()> {
-        self.arm_receives()?;
-        self.arm_wake()?;
-        self.ring.submit()?;
+        let result = self.run_loop();
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Err(e) = self.shutdown() {
+            // A broken ring cannot confirm cancellation. Preserve outstanding kernel
+            // buffers until process exit; the daemon treats reactor exit as fatal.
+            if self.pending_receives != 0 {
+                std::mem::forget(std::mem::take(&mut self.slots));
+            }
+            return Err(e);
+        }
+        result
+    }
+    fn wait(&self) -> io::Result<()> {
         loop {
-            // Responses are queued by workers before they wake the reactor.
-            self.drain_outbound()?;
-            self.ring.submit_and_wait(1)?;
-            self.reap()?;
-            if self.stopped.load(Ordering::SeqCst) {
-                break;
+            match self.ring.submit_and_wait(1) {
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                result => return result.map(|_| ()),
             }
         }
-        self.shutdown();
+    }
+    fn run_loop(&mut self) -> io::Result<()> {
+        self.arm_receives()?;
+        self.arm_wake()?;
+        while !self.stopped.load(Ordering::SeqCst) {
+            self.drain_outbound()?;
+            self.wait()?;
+            self.reap()?;
+        }
         Ok(())
     }
 
@@ -307,13 +324,9 @@ impl UdpReactor {
         if self.wake_armed {
             return Ok(());
         }
-        let entry = opcode::Read::new(
-            Fd(self.wake.fd.as_raw_fd()),
-            self.wake_buffer.as_mut_ptr(),
-            8,
-        )
-        .build()
-        .user_data(WAKE_TOKEN);
+        let entry = opcode::PollAdd::new(Fd(self.wake.fd.as_raw_fd()), libc::POLLIN as u32)
+            .build()
+            .user_data(WAKE_TOKEN);
         self.push(entry)?;
         self.wake_armed = true;
         Ok(())
@@ -329,15 +342,24 @@ impl UdpReactor {
             };
             match pushed {
                 Ok(()) => return Ok(()),
-                Err(_) => {
-                    self.ring.submit()?;
-                }
+                Err(_) => match self.ring.submit() {
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    other => {
+                        other?;
+                    }
+                },
             }
         }
     }
 
     fn drain_outbound(&mut self) -> io::Result<()> {
-        while let Ok(outbound) = self.outbound_rx.try_recv() {
+        for _ in 0..16 {
+            if self.pending_sends >= 64 {
+                break;
+            }
+            let Ok(outbound) = self.outbound_rx.try_recv() else {
+                break;
+            };
             if outbound.bytes.is_empty() {
                 continue;
             }
@@ -351,26 +373,38 @@ impl UdpReactor {
             })
             .build()
             .user_data(pointer as u64);
-            self.push(entry)?;
+            if let Err(e) = self.push(entry) {
+                // SAFETY: push failed before insertion, leaving sole ownership here.
+                unsafe { drop(Box::from_raw(pointer)) };
+                return Err(e);
+            }
             self.pending_sends += 1;
         }
         Ok(())
     }
 
     fn reap(&mut self) -> io::Result<()> {
-        let mut completions: Vec<(u64, i32)> = Vec::with_capacity(64);
-        {
-            let completion = self.ring.completion();
-            for cqe in completion {
-                completions.push((cqe.user_data(), cqe.result()));
+        let count = self.ring.completion().len();
+        for _ in 0..count {
+            let Some(cqe) = self.ring.completion().next() else {
+                break;
+            };
+            let token = cqe.user_data();
+            let result = cqe.result();
+            if token == CANCEL_RECV || token == CANCEL_WAKE {
+                if result < 0 && !matches!(-result, libc::ENOENT | libc::EALREADY) {
+                    return Err(io::Error::from_raw_os_error(-result));
+                }
+                continue;
             }
-        }
-        for (token, result) in completions {
             if token & RECV_TOKEN != 0 {
                 let index = usize::try_from(token & !RECV_TOKEN).unwrap_or(usize::MAX);
                 self.pending_receives = self.pending_receives.saturating_sub(1);
                 if let Some(slot) = self.slots.get_mut(index) {
-                    if result > 0 {
+                    if result > 0
+                        && slot.msg.msg_flags & libc::MSG_TRUNC == 0
+                        && !self.stopped.load(Ordering::SeqCst)
+                    {
                         let length = usize::try_from(result).unwrap_or(0).min(slot.buffer.len());
                         if let Some(peer) = peer_from_sockaddr(&slot.name, slot.msg.msg_namelen) {
                             self.dispatcher.dispatch(
@@ -406,10 +440,27 @@ impl UdpReactor {
                 }
             } else if token == WAKE_TOKEN {
                 self.wake_armed = false;
-                // The eventfd counter has been consumed; drain the channel and
-                // re-arm unless shutdown has started.
-                self.drain_outbound()?;
                 if !self.stopped.load(Ordering::SeqCst) {
+                    if result < 0 {
+                        return Err(io::Error::from_raw_os_error(-result));
+                    }
+                    if result & i32::from(libc::POLLIN) == 0 {
+                        return Err(io::Error::other("unexpected wake readiness"));
+                    }
+                    let mut counter = [0u8; 8];
+                    // SAFETY: counter is writable for eight bytes; this synchronous read retains no pointer.
+                    let n = unsafe {
+                        libc::read(self.wake.fd.as_raw_fd(), counter.as_mut_ptr().cast(), 8)
+                    };
+                    if n < 0 {
+                        let e = io::Error::last_os_error();
+                        if !matches!(
+                            e.kind(),
+                            io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                        ) {
+                            return Err(e);
+                        }
+                    }
                     self.arm_wake()?;
                 }
             } else {
@@ -426,44 +477,26 @@ impl UdpReactor {
         Ok(())
     }
 
-    fn shutdown(&mut self) {
-        // Cancel outstanding receives and the wake read, then reap their
-        // completions so no buffer is freed while the kernel still owns it.
-        for index in 0..self.slots.len() {
-            let entry = opcode::AsyncCancel::new(RECV_TOKEN | index as u64)
-                .build()
-                .user_data(RECV_TOKEN | index as u64);
-            // Ignore a full queue during teardown; the next cancel attempt or
-            // ring close will complete the operation anyway.
-            if let Err(err) = self.push(entry) {
-                log::warn!("uring: cancelling receive failed: {err}");
-                break;
-            }
+    fn shutdown(&mut self) -> io::Result<()> {
+        for i in 0..self.slots.len() {
+            self.push(
+                opcode::AsyncCancel::new(RECV_TOKEN | i as u64)
+                    .build()
+                    .user_data(CANCEL_RECV),
+            )?;
         }
         if self.wake_armed {
-            let entry = opcode::AsyncCancel::new(WAKE_TOKEN)
-                .build()
-                .user_data(WAKE_TOKEN);
-            let _ = self.push(entry);
+            self.push(
+                opcode::AsyncCancel::new(WAKE_TOKEN)
+                    .build()
+                    .user_data(CANCEL_WAKE),
+            )?;
         }
-        let _ = self.ring.submit();
-        let mut guard = 0usize;
-        while (self.pending_receives > 0 || self.pending_sends > 0) && guard < 4096 {
-            guard += 1;
-            if self.ring.submit_and_wait(1).is_err() {
-                break;
-            }
-            if self.reap().is_err() {
-                break;
-            }
+        while self.pending_receives != 0 || self.pending_sends != 0 || self.wake_armed {
+            self.wait()?;
+            self.reap()?;
         }
-        if self.pending_receives > 0 || self.pending_sends > 0 {
-            log::warn!(
-                "uring: teardown left {} receives and {} sends outstanding",
-                self.pending_receives,
-                self.pending_sends
-            );
-        }
+        Ok(())
     }
 }
 
@@ -540,10 +573,12 @@ fn peer_from_sockaddr(storage: &libc::sockaddr_storage, len: socklen_t) -> Optio
             }
             // SAFETY: as above.
             let addr = unsafe { &*(core::ptr::from_ref(storage).cast::<libc::sockaddr_in6>()) };
-            Some(SocketAddr::new(
-                Ipv6Addr::from(addr.sin6_addr.s6_addr).into(),
+            Some(SocketAddr::V6(std::net::SocketAddrV6::new(
+                Ipv6Addr::from(addr.sin6_addr.s6_addr),
                 u16::from_be(addr.sin6_port),
-            ))
+                addr.sin6_flowinfo,
+                addr.sin6_scope_id,
+            )))
         }
         _ => None,
     }
@@ -564,7 +599,7 @@ mod tests {
     use std::time::Duration;
 
     struct Echo {
-        tx: Mutex<Sender<(SocketAddr, Vec<u8>)>>,
+        tx: Mutex<SyncSender<(SocketAddr, Vec<u8>)>>,
     }
 
     use std::sync::Mutex;
@@ -584,7 +619,7 @@ mod tests {
 
     #[test]
     fn udp_roundtrip_through_ring() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
         let dispatcher = Arc::new(Echo { tx: Mutex::new(tx) });
         let server = std::net::UdpSocket::bind("127.0.0.1:0").expect("bind");
         let address = server.local_addr().expect("addr");
@@ -594,6 +629,9 @@ mod tests {
         client
             .set_read_timeout(Some(Duration::from_secs(3)))
             .expect("timeout");
+        client
+            .send_to(&[1; 3000], address)
+            .expect("oversize packet");
         client.send_to(b"hello", address).expect("send");
         let mut buffer = [0u8; 64];
         let (length, _) = client.recv_from(&mut buffer).expect("recv");
@@ -611,6 +649,7 @@ mod tests {
     fn sockaddr_roundtrip_v4_and_v6() {
         for peer in [
             "192.0.2.1:5353".parse::<SocketAddr>().expect("v4"),
+            "[fe80::1%7]:53".parse::<SocketAddr>().expect("scoped"),
             "[2001:db8::1]:53".parse::<SocketAddr>().expect("v6"),
         ] {
             // SAFETY: zeroed storage is valid and immediately filled.
@@ -624,7 +663,7 @@ mod tests {
 
     #[test]
     fn reply_rejects_oversized_datagrams() {
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = mpsc::sync_channel(64);
         let wake = Arc::new(EventFd::new().expect("eventfd"));
         let reply = Reply {
             peer: "127.0.0.1:9".parse().expect("peer"),

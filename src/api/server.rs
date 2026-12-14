@@ -42,8 +42,8 @@ use tokio::task::JoinSet;
 use crate::api::json::{self, Value};
 use crate::api::problem::Problem;
 use crate::api::token::{AuthFailure, Identity, Scope, TokenStore};
-use crate::core::codec;
 use crate::io::control_client::{self as control, PROTOCOL_VERSION};
+use crate::io::dns as codec;
 use crate::proto::control::{
     self as pb, request, response, CacheRequest, ConfigRequest, QueryRequest, RecordRequest,
     StorageRequest, UpstreamRequest, ZoneRequest,
@@ -81,7 +81,7 @@ pub struct ApiConfig {
     pub control_socket: PathBuf,
     /// Bearer-token file.
     pub tokens_file: PathBuf,
-    /// Permit a non-loopback bind (still requires at least one token).
+    /// Acknowledge remote use through a tunnel terminating on loopback.
     pub allow_remote: bool,
     /// Maximum concurrent HTTP connections.
     pub max_connections: usize,
@@ -124,6 +124,9 @@ impl ApiConfig {
                 self.listen
             ));
         }
+        if !self.listen.ip().is_loopback() {
+            return Err("use a tunnel terminating on loopback".into());
+        }
         Ok(())
     }
 }
@@ -131,7 +134,7 @@ impl ApiConfig {
 struct State {
     config: ApiConfig,
     tokens: TokenStore,
-    control_permits: Semaphore,
+    control_permits: Arc<Semaphore>,
     request_id: AtomicU64,
     started: std::time::Instant,
 }
@@ -177,11 +180,17 @@ pub async fn serve_on(
         ));
     }
     let bound = listener.local_addr()?;
+    if !bound.ip().is_loopback() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "only loopback listeners are supported; use an encrypted tunnel",
+        ));
+    }
     let connection_limit = config.max_connections.clamp(1, MAX_CONNECTIONS);
     let state = Arc::new(State {
         config,
         tokens,
-        control_permits: Semaphore::new(connection_limit),
+        control_permits: Arc::new(Semaphore::new(connection_limit)),
         request_id: AtomicU64::new(1),
         started: std::time::Instant::now(),
     });
@@ -230,6 +239,7 @@ pub async fn serve_on(
         while tasks.try_join_next().is_some() {}
     }
 
+    state.control_permits.close();
     drop(listener);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while !tasks.is_empty() {
@@ -363,6 +373,18 @@ async fn handle_inner(
 ) -> Result<Reply, Problem> {
     let meta = meta(&request)?;
 
+    if meta.chunked {
+        return Err(Problem::length_required(
+            "chunked request bodies are not supported; send Content-Length",
+        ));
+    }
+    if let Some(length) = meta.content_length {
+        if length > MAX_REQUEST_BODY as u64 {
+            return Err(Problem::payload_too_large(format!(
+                "request body exceeds {MAX_REQUEST_BODY} bytes"
+            )));
+        }
+    }
     if meta.path_is(&["healthz"]) && meta.method == Method::GET {
         return Ok(Reply::json(
             200,
@@ -408,19 +430,13 @@ async fn handle_inner(
         return Err(Problem::forbidden("this operation requires an admin token"));
     }
 
-    let representation = representation(&meta)?;
-    if meta.chunked {
-        return Err(Problem::length_required(
-            "chunked request bodies are not supported; send Content-Length",
+    if meta.method != Method::GET && meta.if_none_match.is_some() {
+        return Err(Problem::from_control(
+            pb::StatusCode::FAILED_PRECONDITION,
+            "mutation If-None-Match is unsupported",
         ));
     }
-    if let Some(length) = meta.content_length {
-        if length > MAX_REQUEST_BODY as u64 {
-            return Err(Problem::payload_too_large(format!(
-                "request body exceeds {MAX_REQUEST_BODY} bytes"
-            )));
-        }
-    }
+    let representation = representation(&meta)?;
     let body_kind = body_kind(&meta)?;
     let body = read_body(request, meta.content_length).await?;
 
@@ -458,25 +474,23 @@ impl Meta {
 
 fn meta(request: &Request<Incoming>) -> Result<Meta, Problem> {
     let path = request.uri().path();
-    let segments = if let Some(rest) = path.strip_prefix("/api/v1") {
-        let rest = rest.strip_prefix('/').unwrap_or(rest);
-        if rest.is_empty() {
-            Vec::new()
-        } else {
-            rest.trim_end_matches('/')
+    let segments = match path {
+        "/healthz" | "/readyz" => vec![path[1..].to_owned()],
+        _ => {
+            let rest = path
+                .strip_prefix("/api/v1/")
+                .ok_or_else(|| Problem::not_found("unknown route"))?;
+            let parts = rest
+                .trim_end_matches('/')
                 .split('/')
                 .map(decode_segment)
-                .collect::<Result<Vec<_>, _>>()?
+                .collect::<Result<Vec<_>, _>>()?;
+            if matches!(parts.as_slice(), [probe] if matches!(probe.as_str(), "healthz" | "readyz"))
+            {
+                return Err(Problem::not_found("unknown route"));
+            }
+            parts
         }
-    } else {
-        // `/healthz` and `/readyz` are top-level; every other path is unknown
-        // to the router. Keep the raw segment so routing can 404 cleanly.
-        path.trim_start_matches('/')
-            .trim_end_matches('/')
-            .split('/')
-            .filter(|segment| !segment.is_empty())
-            .map(decode_segment)
-            .collect::<Result<Vec<_>, _>>()?
     };
     let query = parse_query(request.uri())?;
     let header = |name: &hyper::header::HeaderName| {
@@ -485,6 +499,19 @@ fn meta(request: &Request<Incoming>) -> Result<Meta, Problem> {
             .get(name)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned)
+    };
+    let joined = |name: &hyper::header::HeaderName| -> Result<Option<String>, Problem> {
+        let mut values = request.headers().get_all(name).iter();
+        let Some(first) = values.next() else {
+            return Ok(None);
+        };
+        let invalid = |_| Problem::bad_request("invalid request header");
+        let mut text = first.to_str().map_err(invalid)?.to_owned();
+        for value in values {
+            text.push(',');
+            text.push_str(value.to_str().map_err(invalid)?);
+        }
+        Ok(Some(text))
     };
     let content_length = match header(&CONTENT_LENGTH) {
         Some(text) => Some(
@@ -498,13 +525,13 @@ fn meta(request: &Request<Incoming>) -> Result<Meta, Problem> {
         method: request.method().clone(),
         segments,
         query,
-        accept: header(&ACCEPT),
+        accept: joined(&ACCEPT)?,
         authorization: header(&AUTHORIZATION),
         content_type: header(&CONTENT_TYPE),
         content_length,
         chunked: request.headers().contains_key(TRANSFER_ENCODING),
-        if_match: header(&IF_MATCH),
-        if_none_match: header(&IF_NONE_MATCH),
+        if_match: joined(&IF_MATCH)?,
+        if_none_match: joined(&IF_NONE_MATCH)?,
     })
 }
 
@@ -580,19 +607,49 @@ fn query_get<'a>(query: &'a [(String, String)], key: &str) -> Option<&'a str> {
 
 fn representation(meta: &Meta) -> Result<Representation, Problem> {
     let accept = meta.accept.as_deref().unwrap_or("*/*");
-    let wants_protobuf = accept.contains("application/x-protobuf")
-        || accept.contains("application/protobuf")
-        || accept.contains("application/octet-stream");
-    let wants_json = accept.contains("application/json")
-        || accept.contains("application/*")
-        || accept.contains("*/*");
-    if cfg!(feature = "api-json") && wants_json && !wants_protobuf {
-        return Ok(Representation::Json);
+    let mut scores = [(0, 0u16); 2];
+    for range in accept.split(',') {
+        let mut pieces = range.split(';');
+        let media = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
+        let mut q = 1000;
+        for param in pieces {
+            if let Some((_, value)) = param
+                .split_once('=')
+                .filter(|(k, _)| k.trim().eq_ignore_ascii_case("q"))
+            {
+                q = value
+                    .trim()
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|v| (0.0..=1.0).contains(v))
+                    .map_or(0, |v| (v * 1000.0).round() as u16);
+            }
+        }
+        for (index, score) in scores.iter_mut().enumerate() {
+            let specificity = match media.as_str() {
+                "*/*" => 1,
+                "application/*" => 2,
+                "application/json" if index == 0 => 3,
+                "application/x-protobuf" | "application/protobuf" | "application/octet-stream"
+                    if index == 1 =>
+                {
+                    3
+                }
+                _ => continue,
+            };
+            *score = (*score).max((specificity, q));
+        }
     }
-    if wants_protobuf {
+    let json = if cfg!(feature = "api-json") {
+        scores[0].1
+    } else {
+        0
+    };
+    let proto = scores[1].1;
+    if proto > json || (proto > 0 && proto == json && scores[1].0 > scores[0].0) {
         return Ok(Representation::Protobuf);
     }
-    if cfg!(feature = "api-json") && wants_json {
+    if json > 0 {
         return Ok(Representation::Json);
     }
     Err(Problem::not_acceptable(
@@ -674,16 +731,21 @@ async fn control_call(state: &State, body: request::Body) -> Result<pb::Response
         ..Default::default()
     };
     let path = state.config.control_socket.clone();
-    let timeout = state.config.control_timeout;
+    let deadline = std::time::Instant::now() + state.config.control_timeout;
+    let shutdown = state.control_permits.clone();
     let _permit = state
         .control_permits
-        .acquire()
+        .clone()
+        .acquire_owned()
         .await
         .map_err(|_| Problem::unavailable("control client is shutting down"))?;
-    let response = tokio::task::spawn_blocking(move || control::call(&path, &request, timeout))
-        .await
-        .map_err(|_| Problem::internal("control client task failed"))?
-        .map_err(|error| Problem::unavailable(format!("control plane unavailable: {error}")))?;
+    let response = tokio::task::spawn_blocking(move || {
+        let _held = _permit;
+        control::call_until(&path, &request, deadline, &|| shutdown.is_closed())
+    })
+    .await
+    .map_err(|_| Problem::internal("control client task failed"))?
+    .map_err(|error| Problem::unavailable(format!("control plane unavailable: {error}")))?;
     let status = response.status.as_option();
     let code = status
         .and_then(|status| status.code.as_known())
@@ -702,20 +764,24 @@ async fn control_call(state: &State, body: request::Body) -> Result<pb::Response
     Ok(response)
 }
 
-fn expected_generation(header: Option<&str>) -> Result<u64, Problem> {
-    let Some(text) = header else {
-        return Ok(0);
-    };
-    let first = text.split(',').next().unwrap_or(text).trim();
-    if first == "*" {
-        return Ok(0);
+fn expected_generation(header: Option<&str>) -> Result<Option<u64>, Problem> {
+    let Some(text) = header else { return Ok(None) };
+    let text = text.trim();
+    if text.contains(',') || text.starts_with("W/") || text == "*" {
+        return Err(Problem::from_control(
+            pb::StatusCode::FAILED_PRECONDITION,
+            "one strong generation tag required",
+        ));
     }
-    let first = first.strip_prefix("W/").unwrap_or(first);
-    let first = first.trim_matches('"');
-    let first = first.strip_prefix("gen-").unwrap_or(first);
-    first
-        .parse::<u64>()
-        .map_err(|_| Problem::bad_request("invalid If-Match; expected \"gen-N\""))
+    let tag = text
+        .strip_prefix('"')
+        .and_then(|s| s.strip_suffix('"'))
+        .unwrap_or(text);
+    tag.strip_prefix("gen-")
+        .unwrap_or(tag)
+        .parse()
+        .map(Some)
+        .map_err(|_| Problem::bad_request("invalid If-Match"))
 }
 
 fn etag_matches(header: &str, etag: &str) -> bool {
@@ -743,32 +809,10 @@ async fn dispatch(
         ("GET", ["status"]) => status_reply(state, representation).await,
         ("GET", ["stats"]) => stats_reply(state, representation).await,
         ("POST", ["query"]) => query_reply(state, representation, body_kind, body).await,
-        ("GET", ["cache"]) => {
-            cache_reply(state, representation, body_kind, body, meta, None, false).await
-        }
-        ("DELETE", ["cache"]) => {
-            cache_reply(
-                state,
-                representation,
-                BodyKind::Empty,
-                body,
-                meta,
-                None,
-                true,
-            )
-            .await
-        }
+        ("GET", ["cache"]) => cache_reply(state, representation, meta, CacheOp::Stat).await,
+        ("DELETE", ["cache"]) => cache_reply(state, representation, meta, CacheOp::FlushAll).await,
         ("DELETE", ["cache", name]) => {
-            cache_reply(
-                state,
-                representation,
-                BodyKind::Empty,
-                body,
-                meta,
-                Some(*name),
-                false,
-            )
-            .await
+            cache_reply(state, representation, meta, CacheOp::FlushName(name)).await
         }
         ("GET", ["zones"]) => zones_reply(state, representation, meta, None).await,
         ("POST", ["zones"]) => zone_add(state, representation, meta, body_kind, body).await,
@@ -930,19 +974,22 @@ async fn query_reply(
     })
 }
 
+enum CacheOp<'a> {
+    Stat,
+    FlushAll,
+    FlushName(&'a str),
+}
 async fn cache_reply(
     state: &State,
     representation: Representation,
-    _body_kind: BodyKind,
-    _body: &[u8],
     meta: &Meta,
-    name: Option<&str>,
-    explicit_all: bool,
+    op: CacheOp<'_>,
 ) -> Result<Reply, Problem> {
-    let (action, name) = match name {
-        Some(name) => (pb::cache_request::Action::FlushName, name.to_owned()),
-        None if explicit_all => (pb::cache_request::Action::FlushAll, String::new()),
-        None => (pb::cache_request::Action::Stat, String::new()),
+    use pb::cache_request::Action;
+    let (action, name) = match op {
+        CacheOp::Stat => (Action::Stat, String::new()),
+        CacheOp::FlushAll => (Action::FlushAll, String::new()),
+        CacheOp::FlushName(n) => (Action::FlushName, n.to_owned()),
     };
     let limit = query_get(&meta.query, "limit")
         .map(str::parse::<u32>)
@@ -985,7 +1032,7 @@ async fn zones_reply(
 ) -> Result<Reply, Problem> {
     let request = if let Some(apex) = apex {
         ZoneRequest {
-            action: pb::zone_request::Action::Show.into(),
+            action: Some(pb::zone_request::Action::Show.into()),
             zone: Some(pb::Zone {
                 apex: apex.to_owned(),
                 class: u32::from(codec::CLASS_IN),
@@ -1007,7 +1054,7 @@ async fn zones_reply(
             .map_err(Problem::bad_request)?
             .unwrap_or_default();
         ZoneRequest {
-            action: pb::zone_request::Action::List.into(),
+            action: Some(pb::zone_request::Action::List.into()),
             cursor,
             limit,
             ..Default::default()
@@ -1072,7 +1119,7 @@ async fn zone_add(
         BodyKind::Protobuf => decode_proto::<pb::Zone>(body)?,
     };
     let request = ZoneRequest {
-        action: pb::zone_request::Action::Add.into(),
+        action: Some(pb::zone_request::Action::Add.into()),
         zone: Some(zone).into(),
         expected_generation: expected_generation(meta.if_match.as_deref())?,
         ..Default::default()
@@ -1102,7 +1149,7 @@ async fn zone_delete(
     apex: &str,
 ) -> Result<Reply, Problem> {
     let request = ZoneRequest {
-        action: pb::zone_request::Action::Delete.into(),
+        action: Some(pb::zone_request::Action::Delete.into()),
         zone: Some(pb::Zone {
             apex: apex.to_owned(),
             class: u32::from(codec::CLASS_IN),
@@ -1154,7 +1201,7 @@ async fn records_list(
         .map_err(Problem::bad_request)?
         .unwrap_or_default();
     let request = RecordRequest {
-        action: pb::record_request::Action::List.into(),
+        action: Some(pb::record_request::Action::List.into()),
         zone: query_get(&meta.query, "zone")
             .unwrap_or_default()
             .to_owned(),
@@ -1203,7 +1250,7 @@ async fn record_reply(
     let class = u32::from(codec::CLASS_IN);
     let request = match operation {
         RecordOp::Get => RecordRequest {
-            action: pb::record_request::Action::Get.into(),
+            action: Some(pb::record_request::Action::Get.into()),
             record: Some(pb::Record {
                 name: name.to_owned(),
                 rtype: u32::from(rtype),
@@ -1214,7 +1261,7 @@ async fn record_reply(
             ..Default::default()
         },
         RecordOp::Delete => RecordRequest {
-            action: pb::record_request::Action::Delete.into(),
+            action: Some(pb::record_request::Action::Delete.into()),
             record: Some(pb::Record {
                 name: name.to_owned(),
                 rtype: u32::from(rtype),
@@ -1262,7 +1309,7 @@ async fn record_reply(
                 }
             };
             RecordRequest {
-                action: pb::record_request::Action::Put.into(),
+                action: Some(pb::record_request::Action::Put.into()),
                 record: Some(record).into(),
                 expected_generation: expected_generation(meta.if_match.as_deref())?,
                 ..Default::default()
@@ -1526,7 +1573,14 @@ fn reply_from_generation(
     json_body: impl FnOnce(response::Body) -> Result<(u64, Value), Problem>,
 ) -> Result<Reply, Problem> {
     if representation == Representation::Protobuf {
-        return Ok(Reply::proto(200, response.encode_to_vec()));
+        let generation = match response.body.as_ref() {
+            Some(response::Body::Cache(r)) => r.generation,
+            Some(response::Body::Record(r)) => r.generation,
+            Some(response::Body::Zone(r)) => r.generation,
+            Some(response::Body::Storage(r)) => r.generation,
+            _ => return Err(Problem::internal("control response missing generation")),
+        };
+        return Ok(Reply::proto(200, response.encode_to_vec()).with_etag(generation));
     }
     let body = response
         .body
@@ -1757,10 +1811,26 @@ mod tests {
     }
 
     #[test]
+    fn proto_etag() {
+        let r = pb::Response {
+            body: Some(response::Body::Record(Box::new(pb::RecordResponse {
+                generation: 7,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        };
+        let reply =
+            reply_from_generation(r, Representation::Protobuf, |_| unreachable!()).expect("reply");
+        assert_eq!(into_http(reply).headers()["etag"], "\"gen-7\"");
+    }
+    #[test]
     fn etag_parsing_round_trips() {
-        assert_eq!(expected_generation(None).expect("none"), 0);
-        assert_eq!(expected_generation(Some("\"gen-42\"")).expect("tag"), 42);
-        assert_eq!(expected_generation(Some("42")).expect("plain"), 42);
+        assert_eq!(expected_generation(None).expect("none"), None);
+        assert_eq!(
+            expected_generation(Some("\"gen-42\"")).expect("tag"),
+            Some(42)
+        );
+        assert_eq!(expected_generation(Some("42")).expect("plain"), Some(42));
         assert!(expected_generation(Some("nope")).is_err());
         assert!(etag_matches("\"gen-7\", \"other\"", "\"gen-7\""));
         assert!(!etag_matches("\"gen-8\"", "\"gen-7\""));
@@ -1773,6 +1843,6 @@ mod tests {
         config.listen = "0.0.0.0:8080".parse().expect("addr");
         assert!(config.validate().is_err());
         config.allow_remote = true;
-        assert!(config.validate().is_ok());
+        assert!(config.validate().is_err());
     }
 }

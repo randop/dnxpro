@@ -10,7 +10,7 @@ v1 ships:
 - The reserved `proto/dnxpro/rules/v1/rules.proto` schema and storage
   namespaces `0x06` (rules) / `0x08` (domain sets), unused.
 - A reserved `Rule` body in the control protocol that always returns
-  `UNIMPLEMENTED`, and REST rule routes that return 501 problem documents.
+  `UNIMPLEMENTED`, and REST rule routes that return 501 for authorized requests (403 for insufficient scope).
 - Reserved `[[rule]]` keys in configuration are parsed and warned about at
   startup ("reserved; the rules engine is deferred"), never silently
   applied.

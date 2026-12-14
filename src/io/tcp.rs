@@ -66,8 +66,24 @@ pub fn run(
 ) -> io::Result<u64> {
     listener.set_nonblocking(true)?;
     let active = Arc::new(AtomicUsize::new(0));
+    struct Slot(Arc<AtomicUsize>);
+    impl Drop for Slot {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+    let mut workers: Vec<(TcpStream, std::thread::JoinHandle<()>)> = Vec::new();
+    let mut failure = None;
     let mut handled = 0u64;
     while !stopped.load(Ordering::SeqCst) {
+        let mut i = 0;
+        while i < workers.len() {
+            if workers[i].1.is_finished() {
+                let _ = workers.swap_remove(i).1.join();
+            } else {
+                i += 1
+            }
+        }
         match listener.accept() {
             Ok((stream, peer)) => {
                 let current = active.load(Ordering::SeqCst);
@@ -79,38 +95,75 @@ pub fn run(
                 }
                 active.fetch_add(1, Ordering::SeqCst);
                 let handler = Arc::clone(&handler);
-                let active = Arc::clone(&active);
+                let slot = Slot(active.clone());
+                let stop = stopped.clone();
                 let options = options.clone();
-                std::thread::Builder::new()
-                    .name("dnxpro-tcp".to_owned())
-                    .spawn(move || {
-                        if serve_connection(stream, peer, handler.as_ref(), &options).is_ok() {
-                            // Counted only for diagnostics.
-                        }
-                        active.fetch_sub(1, Ordering::SeqCst);
-                    })?;
-                handled = handled.saturating_add(1);
+                let result = stream.try_clone().and_then(|interrupt| {
+                    std::thread::Builder::new()
+                        .name("dnxpro-tcp".into())
+                        .spawn(move || {
+                            let _slot = slot;
+                            let _ =
+                                serve_connection(stream, peer, handler.as_ref(), &options, &stop);
+                        })
+                        .map(|thread| (interrupt, thread))
+                });
+                match result {
+                    Ok(worker) => {
+                        workers.push(worker);
+                        handled = handled.saturating_add(1)
+                    }
+                    Err(e) => {
+                        log::warn!("TCP worker: {e}");
+                        std::thread::sleep(Duration::from_millis(25))
+                    }
+                }
             }
             Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
-            Err(err) => return Err(err),
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(
+                        libc::EPROTO
+                            | libc::ECONNABORTED
+                            | libc::ENETDOWN
+                            | libc::ENOPROTOOPT
+                            | libc::EHOSTDOWN
+                            | libc::ENONET
+                            | libc::EHOSTUNREACH
+                            | libc::EOPNOTSUPP
+                            | libc::ENETUNREACH
+                    )
+                ) => {}
+            Err(err) => {
+                failure = Some(err);
+                break;
+            }
         }
     }
-    Ok(handled)
+    for (socket, _) in &workers {
+        let _ = socket.shutdown(std::net::Shutdown::Both);
+    }
+    for (_, thread) in workers {
+        let _ = thread.join();
+    }
+    failure.map_or(Ok(handled), Err)
 }
 
 fn serve_connection(
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer: std::net::SocketAddr,
     handler: &dyn TcpHandler,
     options: &TcpOptions,
+    stopped: &AtomicBool,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(options.idle_timeout))?;
-    stream.set_write_timeout(Some(options.io_timeout))?;
-    loop {
+    let mut stream = super::ring::Timed(stream, std::time::Instant::now());
+    while !stopped.load(Ordering::SeqCst) {
+        stream.1 = std::time::Instant::now() + options.io_timeout.min(options.idle_timeout);
         let mut length_bytes = [0u8; 2];
         match stream.read_exact(&mut length_bytes) {
             Ok(()) => {}
@@ -131,9 +184,12 @@ fn serve_connection(
         if length < 12 {
             return Ok(());
         }
-        stream.set_read_timeout(Some(options.io_timeout))?;
+
         let mut body = vec![0u8; length];
         stream.read_exact(&mut body)?;
+        if stopped.load(Ordering::SeqCst) {
+            break;
+        }
         let Some(response) = handler.handle(&body, peer) else {
             return Ok(());
         };
@@ -143,11 +199,11 @@ fn serve_connection(
         let mut frame = Vec::with_capacity(response.len() + 2);
         frame.extend_from_slice(&(u16::try_from(response.len()).unwrap_or(0)).to_be_bytes());
         frame.extend_from_slice(&response);
+        stream.1 = std::time::Instant::now() + options.io_timeout;
         stream.write_all(&frame)?;
         stream.flush()?;
-        // Restore the generous idle timeout between frames.
-        stream.set_read_timeout(Some(options.idle_timeout))?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

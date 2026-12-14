@@ -38,6 +38,10 @@ name = "dnxapi"
 path = "src/bin/dnxapi.rs"
 required-features = ["api"]
 
+[[test]]
+name = "api_contract"
+required-features = ["server", "api", "api-json"]
+
 [dependencies]
 buffa = { version = "=0.9.2", default-features = false, features = ["std", "text"] }
 crc32c = "0.6"

@@ -96,12 +96,21 @@ api     -> io, proto, hyper (HTTP edge only)
 
 ## Configuration
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:4e47bb888103ee5e81f9d9db78d2b76d65e9999900f088e1ef18609b9a7e6e8e -->
+
 `/etc/dnxpro/dnxpro.toml` plus an optional sibling `conf.d/*.toml` merge
 directory. Validation is strict (unknown keys are errors; unenforceable
 limits fail startup). The default ACL admits private/loopback ranges only;
 an empty `acl.allow` refuses to start. Reload (SIGHUP or the control
 protocol) swaps pipeline-affecting configuration atomically; listener
-bindings and worker counts are startup-only in v1.
+bindings and worker counts are startup-only in v1. Both reload paths apply
+ACL and query-log changes. Changes to `control.admin_gids`, `control.read_gids`,
+`admin_index.max_records` or `admin_index.ram_bytes` require a restart and
+cause reload to fail without replacing the active configuration.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Durability in one paragraph
 

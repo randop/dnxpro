@@ -24,25 +24,7 @@ const MAX_TOTAL_RECORDS: usize = 2_048;
 /// Default EDNS UDP payload cap used when none is configured.
 pub const DEFAULT_EDNS_UDP: u16 = 1232;
 
-/// DNS record type numbers used by the resolver.
-pub mod rtype {
-    pub const A: u16 = 1;
-    pub const NS: u16 = 2;
-    pub const CNAME: u16 = 5;
-    pub const SOA: u16 = 6;
-    pub const PTR: u16 = 12;
-    pub const MX: u16 = 15;
-    pub const TXT: u16 = 16;
-    pub const AAAA: u16 = 28;
-    pub const SRV: u16 = 33;
-    pub const OPT: u16 = 41;
-    pub const DNAME: u16 = 39;
-    pub const ANY: u16 = 255;
-}
-
-/// DNS class number for Internet.
-pub const CLASS_IN: u16 = 1;
-
+pub use crate::io::dns::{rtype, type_from_str, type_to_str, CLASS_IN};
 /// A DNS name as a sequence of labels (the implicit root label is omitted).
 #[derive(Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Name {
@@ -159,8 +141,7 @@ impl Name {
             if index > 0 {
                 out.push('.');
             }
-            // Labels were validated as ASCII when parsed; storage-loaded names
-            // are validated again by `from_ascii`.
+            // Wire labels may contain arbitrary bytes; this is display text only.
             for &byte in label {
                 out.push(char::from(byte));
             }
@@ -186,7 +167,11 @@ impl Name {
         if parent.labels.len() > self.labels.len() {
             return false;
         }
-        self.labels[self.labels.len() - parent.labels.len()..] == parent.labels
+        self.labels
+            .iter()
+            .rev()
+            .zip(parent.labels.iter().rev())
+            .all(|(a, b)| a.eq_ignore_ascii_case(b))
     }
 
     /// The suffix consisting of the last `count` labels.
@@ -292,6 +277,7 @@ pub enum Rdata {
     Aaaa(Ipv6Addr),
     /// CNAME, NS, PTR or DNAME target.
     Name(Name),
+    Minfo(Name, Name),
     Mx {
         preference: u16,
         exchange: Name,
@@ -405,13 +391,15 @@ impl Message {
 
     /// Attach an OPT record derived from the query (if the query had EDNS).
     pub fn echo_opt(&mut self, query: &Self, payload_cap: u16) {
+        let extended = self.opt().map_or(0, |rr| rr.ttl & 0xff00_0000);
+        self.additional.retain(|rr| rr.rtype != rtype::OPT);
         if let Some(opt) = query.opt() {
             let payload = opt.edns_payload_size().min(payload_cap).max(512);
             self.additional.push(Record {
                 name: Name::root(),
                 rtype: rtype::OPT,
                 class: payload,
-                ttl: u32::from(opt.edns_do()) << 15,
+                ttl: extended | (u32::from(opt.edns_do()) << 15),
                 rdata: Rdata::Opt(Vec::new()),
             });
         }
@@ -539,7 +527,7 @@ fn parse_records(
         if rdata_end > bytes.len() {
             return Err(CodecError::LengthOutOfRange);
         }
-        let rdata = parse_rdata(rtype, bytes, *cursor, rdlength)?;
+        let rdata = parse_rdata(rtype, bytes, *cursor, rdlength, true)?;
         *cursor = rdata_end;
         records.push(Record {
             name,
@@ -557,6 +545,7 @@ fn parse_rdata(
     packet: &[u8],
     start: usize,
     rdlength: usize,
+    compression: bool,
 ) -> Result<Rdata, CodecError> {
     let end = start
         .checked_add(rdlength)
@@ -575,9 +564,9 @@ fn parse_rdata(
                 .map_err(|_| CodecError::InvalidRdata("AAAA must be 16 bytes"))?;
             Ok(Rdata::Aaaa(Ipv6Addr::from(octets)))
         }
-        rtype::CNAME | rtype::NS | rtype::PTR | rtype::DNAME => {
+        3 | 4 | 7..=9 | rtype::CNAME | rtype::NS | rtype::PTR | rtype::DNAME => {
             let mut cursor = start;
-            let name = parse_name(packet, &mut cursor)?;
+            let name = read_name(packet, &mut cursor, compression)?;
             if cursor != end {
                 return Err(CodecError::InvalidRdata("trailing bytes after name"));
             }
@@ -586,7 +575,7 @@ fn parse_rdata(
         rtype::MX => {
             let preference = read_u16(packet, start)?;
             let mut cursor = start + 2;
-            let exchange = parse_name(packet, &mut cursor)?;
+            let exchange = read_name(packet, &mut cursor, compression)?;
             if cursor != end {
                 return Err(CodecError::InvalidRdata("trailing bytes after MX"));
             }
@@ -600,7 +589,7 @@ fn parse_rdata(
             let weight = read_u16(packet, start + 2)?;
             let port = read_u16(packet, start + 4)?;
             let mut cursor = start + 6;
-            let target = parse_name(packet, &mut cursor)?;
+            let target = read_name(packet, &mut cursor, compression)?;
             if cursor != end {
                 return Err(CodecError::InvalidRdata("trailing bytes after SRV"));
             }
@@ -613,8 +602,8 @@ fn parse_rdata(
         }
         rtype::SOA => {
             let mut cursor = start;
-            let mname = parse_name(packet, &mut cursor)?;
-            let rname = parse_name(packet, &mut cursor)?;
+            let mname = read_name(packet, &mut cursor, compression)?;
+            let rname = read_name(packet, &mut cursor, compression)?;
             let serial = read_u32(packet, cursor)?;
             let refresh = read_u32(packet, cursor + 4)?;
             let retry = read_u32(packet, cursor + 8)?;
@@ -671,11 +660,24 @@ fn parse_rdata(
             }
             Ok(Rdata::Opt(options))
         }
+        14 => {
+            // MINFO: RMAILBX, EMAILBX
+            let mut cursor = start;
+            let a = read_name(packet, &mut cursor, compression)?;
+            let b = read_name(packet, &mut cursor, compression)?;
+            if cursor != end {
+                return Err(CodecError::InvalidRdata("trailing MINFO bytes"));
+            }
+            Ok(Rdata::Minfo(a, b))
+        }
         _ => Ok(Rdata::Raw(slice.to_vec())),
     }
 }
 
 fn parse_name(packet: &[u8], cursor: &mut usize) -> Result<Name, CodecError> {
+    read_name(packet, cursor, true)
+}
+fn read_name(packet: &[u8], cursor: &mut usize, compression: bool) -> Result<Name, CodecError> {
     let mut labels: Vec<Vec<u8>> = Vec::new();
     let mut position = *cursor;
     let mut jumps = 0usize;
@@ -711,7 +713,7 @@ fn parse_name(packet: &[u8], cursor: &mut usize) -> Result<Name, CodecError> {
                 labels.push(label.to_vec());
                 position += label_len;
             }
-            0xc0 => {
+            0xc0 if compression => {
                 if position + 1 >= packet.len() {
                     return Err(CodecError::Truncated);
                 }
@@ -840,7 +842,7 @@ impl Writer {
         // pointer points backwards and covers the most labels.
         let labels = name.labels();
         let mut best: Option<(usize, u16)> = None;
-        for index in 0..=labels.len() {
+        for index in 0..labels.len() {
             let suffix = encode_labels(&labels[index..]);
             if let Some(&offset) = self.compression.get(&suffix) {
                 best = Some((index, offset));
@@ -850,7 +852,7 @@ impl Writer {
         let split = best.map_or(labels.len(), |(index, _)| index);
         for index in 0..split {
             let offset = u16::try_from(self.bytes.len()).unwrap_or(0);
-            if offset < 0x4000 {
+            if best.is_none() && offset < 0x4000 {
                 self.compression
                     .entry(encode_labels(&labels[index..]))
                     .or_insert(offset);
@@ -862,12 +864,6 @@ impl Writer {
         if let Some((_, pointer)) = best {
             self.u16(0xc000 | pointer);
         } else {
-            let offset = u16::try_from(self.bytes.len()).unwrap_or(0);
-            if offset < 0x4000 {
-                self.compression
-                    .entry(encode_labels(&labels[split..]))
-                    .or_insert(offset);
-            }
             self.u8(0);
         }
     }
@@ -882,7 +878,12 @@ impl Writer {
         match &record.rdata {
             Rdata::A(addr) => self.raw(&addr.octets()),
             Rdata::Aaaa(addr) => self.raw(&addr.octets()),
+            Rdata::Name(target) if record.rtype == rtype::DNAME => self.raw(&target.to_wire()),
             Rdata::Name(target) => self.name(target),
+            Rdata::Minfo(a, b) => {
+                self.name(a);
+                self.name(b);
+            }
             Rdata::Mx {
                 preference,
                 exchange,
@@ -899,7 +900,7 @@ impl Writer {
                 self.u16(*priority);
                 self.u16(*weight);
                 self.u16(*port);
-                self.name(target);
+                self.raw(&target.to_wire());
             }
             Rdata::Soa {
                 mname,
@@ -965,55 +966,6 @@ fn encode_labels(labels: &[Vec<u8>]) -> Vec<u8> {
 // Presentation helpers used by the admin API, CLI and storage backup format.
 // ---------------------------------------------------------------------------
 
-/// Parse a record type token (mnemonic or numeric).
-///
-/// # Errors
-/// Returns [`CodecError::UnknownType`] for an unrecognised token.
-pub fn type_from_str(token: &str) -> Result<u16, CodecError> {
-    let upper = token.trim().to_ascii_uppercase();
-    let known = match upper.as_str() {
-        "A" => Some(rtype::A),
-        "NS" => Some(rtype::NS),
-        "CNAME" => Some(rtype::CNAME),
-        "SOA" => Some(rtype::SOA),
-        "PTR" => Some(rtype::PTR),
-        "MX" => Some(rtype::MX),
-        "TXT" => Some(rtype::TXT),
-        "AAAA" => Some(rtype::AAAA),
-        "SRV" => Some(rtype::SRV),
-        "DNAME" => Some(rtype::DNAME),
-        "OPT" => Some(rtype::OPT),
-        "ANY" => Some(rtype::ANY),
-        _ => None,
-    };
-    if let Some(value) = known {
-        return Ok(value);
-    }
-    upper
-        .parse::<u16>()
-        .map_err(|_| CodecError::UnknownType(token.to_owned()))
-}
-
-/// Render a record type number as its mnemonic where one is known.
-#[must_use]
-pub fn type_to_str(value: u16) -> String {
-    match value {
-        rtype::A => "A".to_owned(),
-        rtype::NS => "NS".to_owned(),
-        rtype::CNAME => "CNAME".to_owned(),
-        rtype::SOA => "SOA".to_owned(),
-        rtype::PTR => "PTR".to_owned(),
-        rtype::MX => "MX".to_owned(),
-        rtype::TXT => "TXT".to_owned(),
-        rtype::AAAA => "AAAA".to_owned(),
-        rtype::SRV => "SRV".to_owned(),
-        rtype::OPT => "OPT".to_owned(),
-        rtype::DNAME => "DNAME".to_owned(),
-        rtype::ANY => "ANY".to_owned(),
-        other => format!("TYPE{other}"),
-    }
-}
-
 /// Parse a class token.
 ///
 /// # Errors
@@ -1053,7 +1005,7 @@ pub fn rdata_from_text(rtype_value: u16, text: &str) -> Result<Vec<u8>, CodecErr
                 .map_err(|_| CodecError::InvalidText("expected IPv6 address"))?;
             Ok(addr.octets().to_vec())
         }
-        rtype::CNAME | rtype::NS | rtype::PTR | rtype::DNAME => {
+        3 | 4 | 7..=9 | rtype::CNAME | rtype::NS | rtype::PTR | rtype::DNAME => {
             Ok(Name::from_ascii(text)?.to_wire())
         }
         rtype::MX => {
@@ -1156,6 +1108,7 @@ pub fn rdata_to_text(rtype_value: u16, bytes: &[u8]) -> Result<String, CodecErro
     Ok(match rdata {
         Rdata::A(addr) => addr.to_string(),
         Rdata::Aaaa(addr) => addr.to_string(),
+        Rdata::Minfo(a, b) => format!("{} {}", a.to_ascii(), b.to_ascii()),
         Rdata::Name(name) => name.to_ascii(),
         Rdata::Mx {
             preference,
@@ -1211,6 +1164,10 @@ pub fn rdata_to_wire(rdata: &Rdata) -> Result<Vec<u8>, CodecError> {
     match rdata {
         Rdata::A(address) => out.extend_from_slice(&address.octets()),
         Rdata::Aaaa(address) => out.extend_from_slice(&address.octets()),
+        Rdata::Minfo(a, b) => {
+            out.extend(a.to_wire());
+            out.extend(b.to_wire());
+        }
         Rdata::Name(name) => out.extend_from_slice(&name.to_wire()),
         Rdata::Mx {
             preference,
@@ -1269,11 +1226,7 @@ pub fn rdata_to_wire(rdata: &Rdata) -> Result<Vec<u8>, CodecError> {
 }
 
 pub fn parse_rdata_uncompressed(rtype_value: u16, bytes: &[u8]) -> Result<Rdata, CodecError> {
-    // Compression is not allowed in canonical storage RDATA; parsing against
-    // the RDATA slice rejects any pointer because pointers would point at
-    // offsets within this tiny slice and almost certainly fail the
-    // forward-pointer rule.
-    parse_rdata(rtype_value, bytes, 0, bytes.len())
+    parse_rdata(rtype_value, bytes, 0, bytes.len(), false)
 }
 
 /// Validate canonical uncompressed RDATA for a type.
@@ -1290,7 +1243,15 @@ pub fn validate_rdata(rtype_value: u16, bytes: &[u8]) -> Result<(), CodecError> 
     }
     if matches!(
         rtype_value,
-        rtype::CNAME | rtype::NS | rtype::PTR | rtype::DNAME | rtype::MX | rtype::SRV | rtype::SOA
+        3 | 4 | 7
+            ..=9 | rtype::CNAME
+                | rtype::NS
+                | rtype::PTR
+                | rtype::DNAME
+                | rtype::MX
+                | rtype::SRV
+                | rtype::SOA
+                | 14
     ) {
         let _ = parse_rdata_uncompressed(rtype_value, bytes)?;
         return Ok(());
@@ -1373,7 +1334,11 @@ fn parse_txt_strings(text: &str) -> Result<Vec<Vec<u8>>, CodecError> {
                             let d2 = second - b'0';
                             let d3 = third - b'0';
                             index += 2;
-                            out.push(d1 * 100 + d2 * 10 + d3);
+                            let value = u16::from(d1) * 100 + u16::from(d2) * 10 + u16::from(d3);
+                            out.push(
+                                u8::try_from(value)
+                                    .map_err(|_| CodecError::InvalidText("TXT decimal escape"))?,
+                            );
                         } else {
                             out.push(escaped);
                         }
@@ -1477,7 +1442,7 @@ mod tests {
             rdata: Rdata::A(Ipv4Addr::new(192, 0, 2, 1)),
         });
         let encoded = serialize(&response, MAX_MESSAGE_BYTES).expect("serialize");
-        assert!(encoded.len() < 12 + 2 + query.questions[0].name.wire_len() + 4 + 16 + 16);
+        assert!(encoded.len() < 56);
         let parsed = parse(&encoded).expect("parse");
         assert_eq!(parsed.answers.len(), 1);
         assert_eq!(parsed.answers[0].name.to_ascii(), "example.com");
@@ -1582,5 +1547,59 @@ mod tests {
                 data: vec![0, 0, 0, 0]
             }])
         );
+    }
+
+    #[test]
+    fn canonical_names_and_txt_boundaries() {
+        for (ty, prefix) in [(rtype::MX, 2), (rtype::SRV, 6)] {
+            let mut data = vec![0; prefix];
+            data.extend([0xc0, 0]);
+            assert!(validate_rdata(ty, &data).is_err());
+            data.truncate(prefix);
+            data.push(0);
+            assert!(validate_rdata(ty, &data).is_ok());
+        }
+        let mut soa = vec![0, 0xc0, 0];
+        soa.extend([0; 20]);
+        assert!(validate_rdata(rtype::SOA, &soa).is_err());
+        assert!(validate_rdata(rtype::SOA, &[0; 22]).is_ok());
+        assert_eq!(
+            rdata_from_text(rtype::TXT, r#""\255""#).expect("byte"),
+            [1, 255]
+        );
+        for text in [r#""\256""#, r#""\999""#] {
+            assert!(matches!(
+                rdata_from_text(rtype::TXT, text),
+                Err(CodecError::InvalidText(_))
+            ))
+        }
+        assert_eq!(type_from_str(&type_to_str(65000)).expect("type"), 65000);
+        assert!(type_from_str("TYPE65536").is_err());
+    }
+    #[test]
+    fn compressed_legacy_names_survive_relocation() {
+        let packet = b"\x01a\0\xc0\0\xc0\0";
+        for ty in [3, 4, 7, 8, 9, 14] {
+            let size = if ty == 14 { 4 } else { 2 };
+            let rr = parse_rdata(ty, packet, 3, size, true).expect("compressed");
+            let canonical = rdata_to_wire(&rr).expect("wire");
+            assert!(!canonical.contains(&0xc0));
+            assert_eq!(
+                parse_rdata_uncompressed(ty, &canonical).expect("canonical"),
+                rr
+            );
+        }
+    }
+    #[test]
+    fn long_suffix_series_stays_decodable() {
+        let mut msg = sample_query();
+        for n in 1..50 {
+            msg.questions.push(Question {
+                name: Name::from_ascii(&format!("{}example.com", "x.".repeat(n))).expect("name"),
+                ..msg.questions[0].clone()
+            });
+        }
+        let bytes = serialize(&msg, 65535).expect("encode");
+        assert_eq!(parse(&bytes).expect("parse"), msg);
     }
 }

@@ -65,6 +65,7 @@ pub struct StoreOptions {
 pub enum StoreError {
     /// Local I/O failure.
     Io(io::Error),
+    Key(key::KeyError),
     /// Snapshot encoding/decoding failure (backup export/import format).
     Snapshot(snapshot::SnapshotError),
     /// LSM engine failure.
@@ -89,6 +90,7 @@ pub enum StoreError {
 impl std::fmt::Display for StoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Key(e) => e.fmt(f),
             Self::Io(err) => write!(f, "storage I/O: {err}"),
             Self::Snapshot(err) => write!(f, "{err}"),
             Self::Lsm(message) => write!(f, "lsm storage: {message}"),
@@ -110,6 +112,7 @@ impl std::error::Error for StoreError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(err) => Some(err),
+            Self::Key(e) => Some(e),
             Self::Snapshot(err) => Some(err),
             Self::Lsm(_) => None,
             _ => None,
@@ -146,6 +149,7 @@ pub struct OpenOutcome {
 
 struct Inner {
     dataset: Arc<Dataset>,
+    pending: Option<(SeqNo, u64)>,
     recent_commits: VecDeque<Instant>,
     storage_bytes: u64,
     /// Cached `Dataset::estimated_bytes()` for the current generation,
@@ -165,11 +169,8 @@ pub(crate) struct Engine {
     visible_seqno: SequenceNumberCounter,
 }
 
-impl Drop for Engine {
-    fn drop(&mut self) {
-        // Close the engine handle and wait for its background parts to let
-        // go of the directory, so a reopen of the same directory right
-        // after drop cannot race the directory lock.
+impl Engine {
+    pub(crate) fn shutdown(mut self) {
         if let Some(tree) = self.tree.take() {
             tree.close().wait();
         }
@@ -241,8 +242,8 @@ impl Engine {
         seqno.fetch_max(visible_at);
         visible_seqno.fetch_max(visible_at);
 
-        let dataset = load_dataset(&tree, visible_seqno.get())?;
-        if dataset.estimated_bytes() > options.max_dataset_bytes as usize {
+        let dataset = load_dataset(&tree, visible_seqno.get(), &options)?;
+        if dataset.estimated_bytes() as u64 > options.max_dataset_bytes {
             return Err(StoreError::ResourceExhausted(format!(
                 "LSM dataset is {} bytes, above the configured cap of {}",
                 dataset.estimated_bytes(),
@@ -271,6 +272,7 @@ impl Engine {
                 options,
                 inner: Mutex::new(Inner {
                     dataset: Arc::new(dataset),
+                    pending: None,
                     recent_commits: VecDeque::new(),
                     storage_bytes,
                     estimated_bytes,
@@ -325,47 +327,78 @@ impl Engine {
     /// validation or durable write fails.
     pub(crate) fn commit_mutation(
         &self,
+        shared: &SharedState,
         expected_generation: Option<u64>,
         mutation: Mutation,
     ) -> Result<Arc<Dataset>, StoreError> {
-        let mut inner = self.inner.lock().expect("store lock poisoned");
-        let current_generation = inner.dataset.generation;
-        if let Some(expected) = expected_generation {
-            if expected != current_generation {
-                return Err(StoreError::GenerationMismatch {
-                    expected,
-                    actual: current_generation,
-                });
+        // T1 is the sole writer. Release the engine lock before preparing the serving index.
+        let (generation, planned, candidate) = {
+            let mut inner = self.inner.lock().expect("store lock poisoned");
+            if inner.pending.is_some() {
+                return Err(recovery_required());
             }
-        }
-        self.enforce_rate_limit(&mut inner)?;
-        if self.options.min_free_bytes > 0 {
-            let available = super::fs::available_bytes(&self.dir)?;
-            if available < self.options.min_free_bytes {
+            let current_generation = inner.dataset.generation;
+            if let Some(expected) = expected_generation {
+                if expected != current_generation {
+                    return Err(StoreError::GenerationMismatch {
+                        expected,
+                        actual: current_generation,
+                    });
+                }
+            }
+            self.enforce_rate_limit(&mut inner)?;
+            if self.options.min_free_bytes > 0 {
+                let available = super::fs::available_bytes(&self.dir)?;
+                if available < self.options.min_free_bytes {
+                    return Err(StoreError::ResourceExhausted(format!(
+                        "free space {available} below stop-write threshold {}",
+                        self.options.min_free_bytes
+                    )));
+                }
+            }
+            let generation = current_generation
+                .checked_add(1)
+                .ok_or_else(|| StoreError::ResourceExhausted("generation exhausted".to_owned()))?;
+            let planned =
+                plan_mutation(&inner.dataset, inner.estimated_bytes, &mutation, generation)?;
+            if planned.new_record_count > self.options.max_records as usize {
                 return Err(StoreError::ResourceExhausted(format!(
-                    "free space {available} below stop-write threshold {}",
-                    self.options.min_free_bytes
+                    "dataset would hold {} records, cap is {}",
+                    planned.new_record_count, self.options.max_records
                 )));
             }
-        }
-        let generation = current_generation
-            .checked_add(1)
-            .ok_or_else(|| StoreError::ResourceExhausted("generation exhausted".to_owned()))?;
-        let planned = plan_mutation(&inner.dataset, inner.estimated_bytes, &mutation, generation)?;
-        if planned.new_record_count > self.options.max_records as usize {
-            return Err(StoreError::ResourceExhausted(format!(
-                "dataset would hold {} records, cap is {}",
-                planned.new_record_count, self.options.max_records
-            )));
-        }
-        if planned.new_estimated_bytes > self.options.max_dataset_bytes as usize {
-            return Err(StoreError::ResourceExhausted(format!(
-                "dataset would be {} bytes, cap is {}",
-                planned.new_estimated_bytes, self.options.max_dataset_bytes
-            )));
-        }
+            if planned.new_estimated_bytes as u64 > self.options.max_dataset_bytes {
+                return Err(StoreError::ResourceExhausted(format!(
+                    "dataset would be {} bytes, cap is {}",
+                    planned.new_estimated_bytes, self.options.max_dataset_bytes
+                )));
+            }
 
+            (
+                generation,
+                planned,
+                shared
+                    .prepare
+                    .get()
+                    .map(|prepare| (prepare, inner.dataset.clone())),
+            )
+        };
+        let publish = if let Some((prepare, dataset)) = candidate {
+            let candidate = Candidate {
+                base: match &mutation {
+                    Mutation::ReplaceAll(data) => data,
+                    _ => &dataset,
+                },
+                change: Some((&planned.changed_key, &mutation)),
+                generation,
+            };
+            Some(prepare(&candidate).map_err(StoreError::ResourceExhausted)?)
+        } else {
+            None
+        };
+        let mut inner = self.inner.lock().expect("store lock poisoned");
         let seqno = self.seqno.next();
+        inner.pending = Some((seqno, generation));
         let tree = self.tree();
         tree.apply_batch(planned.batch, seqno)?;
         tree.flush_active_memtable(0)?;
@@ -382,8 +415,16 @@ impl Engine {
             .storage_stats()
             .map(|stats| stats.used_bytes)
             .unwrap_or(inner.storage_bytes);
-        inner.recent_commits.push_back(Instant::now());
-        Ok(inner.dataset.clone())
+        if self.options.max_commits_per_minute != 0 {
+            inner.recent_commits.push_back(Instant::now());
+        }
+        inner.pending = None;
+        let dataset = inner.dataset.clone();
+        drop(inner);
+        if let Some(publish) = publish {
+            publish()
+        }
+        Ok(dataset)
     }
 
     /// Reload the dataset from the LSM tree (used after external edits).
@@ -393,7 +434,22 @@ impl Engine {
     /// inconsistent.
     pub(crate) fn reload(&self) -> Result<Arc<Dataset>, StoreError> {
         let mut inner = self.inner.lock().expect("store lock poisoned");
-        let dataset = load_dataset(self.tree(), self.visible_seqno.get())?;
+        let visible = if let Some((seqno, _)) = inner.pending {
+            self.tree().flush_active_memtable(0)?;
+            self.tree().persist_flushes()?;
+            seqno.saturating_add(1)
+        } else {
+            self.visible_seqno.get()
+        };
+        let dataset = load_dataset(self.tree(), visible, &self.options)?;
+        if inner
+            .pending
+            .is_some_and(|(_, generation)| generation != dataset.generation)
+        {
+            return Err(recovery_required());
+        }
+        self.visible_seqno.fetch_max(visible);
+        inner.pending = None;
         inner.estimated_bytes = dataset.estimated_bytes();
         inner.storage_bytes = self
             .tree()
@@ -410,7 +466,7 @@ impl Engine {
     /// Returns a store error when the tree cannot be read or its contents
     /// disagree with the in-memory generation.
     pub(crate) fn verify(&self) -> Result<String, StoreError> {
-        let stored = load_dataset(self.tree(), self.visible_seqno.get())?;
+        let stored = load_dataset(self.tree(), self.visible_seqno.get(), &self.options)?;
         let current = self.dataset();
         if stored.generation != current.generation
             || stored.records != current.records
@@ -437,21 +493,8 @@ impl Engine {
     pub(crate) fn export(&self, path: &Path) -> Result<u64, StoreError> {
         let dataset = self.dataset();
         let bytes = snapshot::encode(&dataset)?;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
-        }
-        let temp = path.with_extension("tmp");
-        {
-            let mut file = File::create(&temp)?;
-            file.write_all(&bytes)?;
-            file.sync_all()?;
-        }
-        fs::rename(&temp, path)?;
-        if let Some(parent) = path.parent() {
-            sync_dir(parent)?;
-        }
+        crate::io::staging::replace(path, |file| file.write_all(&bytes))?;
+        sync_dir(crate::io::staging::parent(path))?;
         Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
     }
 
@@ -462,12 +505,28 @@ impl Engine {
     /// Returns a store error when the file is invalid or the write fails.
     pub(crate) fn import(
         &self,
+        shared: &SharedState,
         path: &Path,
         expected_generation: Option<u64>,
     ) -> Result<Arc<Dataset>, StoreError> {
-        let bytes = fs::read(path)?;
-        let imported = snapshot::decode(&bytes)?;
+        use std::io::Read;
+        let limit = self.options.max_dataset_bytes.saturating_add(128);
+        let mut bytes = Vec::new();
+        File::open(path)?
+            .take(limit.saturating_add(1))
+            .read_to_end(&mut bytes)?;
+        if bytes.len() as u64 > limit {
+            return Err(StoreError::ResourceExhausted(
+                "snapshot file too large".into(),
+            ));
+        }
+        let imported = snapshot::decode_bounded(
+            &bytes,
+            self.options.max_records,
+            self.options.max_dataset_bytes,
+        )?;
         self.commit_mutation(
+            shared,
             expected_generation,
             Mutation::ReplaceAll(Box::new(imported)),
         )
@@ -478,6 +537,15 @@ impl Engine {
     /// # Errors
     /// Returns [`StoreError`] when the engine flush fails.
     pub(crate) fn flush(&self) -> Result<(), StoreError> {
+        if self
+            .inner
+            .lock()
+            .expect("store lock poisoned")
+            .pending
+            .is_some()
+        {
+            return Err(recovery_required());
+        }
         let tree = self.tree();
         tree.flush_active_memtable(0)?;
         tree.persist_flushes()?;
@@ -490,6 +558,15 @@ impl Engine {
     /// # Errors
     /// Returns [`StoreError`] when compaction fails.
     pub(crate) fn compact(&self) -> Result<(), StoreError> {
+        if self
+            .inner
+            .lock()
+            .expect("store lock poisoned")
+            .pending
+            .is_some()
+        {
+            return Err(recovery_required());
+        }
         self.tree()
             .major_compact(u64::MAX, self.visible_seqno.get())?;
         self.refresh_storage_bytes();
@@ -531,7 +608,10 @@ impl Engine {
 /// Readers clone the current `Arc<Dataset>` under a short read lock; the
 /// worker publishes each new generation here before replying to the
 /// commit that produced it.
+type Publish = Box<dyn FnOnce() + Send>;
+type Prepare = Box<dyn Fn(&Candidate<'_>) -> Result<Publish, String> + Send + Sync>;
 pub(crate) struct SharedState {
+    prepare: std::sync::OnceLock<Prepare>,
     dataset: RwLock<Arc<Dataset>>,
     storage_bytes: AtomicU64,
     dir: PathBuf,
@@ -544,6 +624,7 @@ pub(crate) struct SharedState {
 impl SharedState {
     fn new(dir: PathBuf) -> Self {
         Self {
+            prepare: std::sync::OnceLock::new(),
             dataset: RwLock::new(Arc::new(Dataset::default())),
             storage_bytes: AtomicU64::new(0),
             dir,
@@ -575,19 +656,29 @@ impl SharedState {
 /// to it over a bounded channel and serves reads from the last published
 /// dataset snapshot without touching the engine. Dropping the last
 /// handle disconnects the queue, the worker closes the tree, and this
-/// `Drop` joins it.
+/// `shutdown` joins it. Drop only disconnects and detaches.
 pub struct Store {
     shared: Arc<SharedState>,
     sender: Option<SyncSender<super::worker::Job>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
 
-impl Drop for Store {
-    fn drop(&mut self) {
+impl Store {
+    /// Disconnect the queue and wait for the worker to release the directory.
+    pub fn shutdown(mut self) -> io::Result<()> {
         drop(self.sender.take());
         if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
+            handle
+                .join()
+                .map_err(|_| io::Error::other("storage worker panicked"))?;
         }
+        Ok(())
+    }
+    pub(crate) fn prepare_index(
+        &self,
+        prepare: impl Fn(&Candidate<'_>) -> Result<Publish, String> + Send + Sync + 'static,
+    ) {
+        let _ = self.shared.prepare.set(Box::new(prepare));
     }
 }
 
@@ -615,7 +706,7 @@ impl Store {
     /// stored data is inconsistent, or the dataset exceeds the caps.
     pub fn open(options: StoreOptions) -> Result<OpenOutcome, StoreError> {
         let shared = Arc::new(SharedState::new(options.dir.clone()));
-        let (sender, handle, report_rx) = super::worker::spawn(options, Arc::clone(&shared));
+        let (sender, handle, report_rx) = super::worker::spawn(options, Arc::clone(&shared))?;
         match report_rx.recv() {
             Ok(Ok(report)) => Ok(OpenOutcome {
                 store: Store {
@@ -716,8 +807,7 @@ impl Store {
         class: u16,
         expected_generation: Option<u64>,
     ) -> Result<Arc<Dataset>, StoreError> {
-        let canonical = key::canonical_name(name)
-            .map_err(|err| StoreError::InvalidArgument(err.0.to_owned()))?;
+        let canonical = key::canonical_name(name).map_err(StoreError::Key)?;
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send_job(super::worker::Job::Commit {
             mutation: Mutation::DeleteRecord {
@@ -748,7 +838,10 @@ impl Store {
         }
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send_job(super::worker::Job::Commit {
-            mutation: Mutation::AddZone(zone),
+            mutation: Mutation::AddZone(StoredZone {
+                apex: key::canonical_name(&zone.apex).map_err(StoreError::Key)?,
+                ..zone
+            }),
             expected_generation,
             reply: reply_tx,
         })?;
@@ -768,8 +861,7 @@ impl Store {
         class: u16,
         expected_generation: Option<u64>,
     ) -> Result<Arc<Dataset>, StoreError> {
-        let canonical = key::canonical_name(apex)
-            .map_err(|err| StoreError::InvalidArgument(err.0.to_owned()))?;
+        let canonical = key::canonical_name(apex).map_err(StoreError::Key)?;
         let (reply_tx, reply_rx) = mpsc::channel();
         self.send_job(super::worker::Job::Commit {
             mutation: Mutation::DeleteZone {
@@ -794,13 +886,12 @@ impl Store {
         rtype: u16,
         class: u16,
     ) -> Result<Option<StoredRrset>, StoreError> {
-        let canonical = key::canonical_name(name)
-            .map_err(|err| StoreError::InvalidArgument(err.0.to_owned()))?;
+        let canonical = key::canonical_name(name).map_err(StoreError::Key)?;
         let dataset = self.dataset();
         dataset
             .get(&canonical, rtype, class)
             .map(|record| record.cloned())
-            .map_err(StoreError::InvalidArgument)
+            .map_err(StoreError::Key)
     }
 
     /// List records, optionally restricted to a zone subtree.
@@ -815,57 +906,39 @@ impl Store {
         cursor: Option<&[u8]>,
         limit: usize,
     ) -> Result<(Vec<StoredRrset>, Option<Vec<u8>>), StoreError> {
-        let limit = limit.clamp(1, 1_000);
-        let dataset = self.dataset();
-        let prefix = match zone {
-            Some(zone) if !zone.trim().is_empty() && zone != "." => Some(
-                key::encode_prefix(NS_RRSET, 0, 1, zone)
-                    .map_err(|err| StoreError::InvalidArgument(err.0.to_owned()))?,
-            ),
-            _ => None,
-        };
-        let start = match (&prefix, cursor) {
-            (_, Some(cursor)) => cursor.to_vec(),
-            (Some(prefix), None) => prefix.clone(),
-            (None, None) => Vec::new(),
-        };
-        let mut records = Vec::with_capacity(limit);
-        let mut last_key = None;
-        for (key, value) in dataset.records.range(start..) {
-            if cursor.is_some_and(|cursor| key.as_slice() == cursor) {
-                continue;
-            }
-            if let Some(prefix) = &prefix {
-                if !key.starts_with(prefix) {
-                    break;
-                }
-            }
-            records.push(value.clone());
-            last_key = Some(key.clone());
-            if records.len() == limit {
-                break;
-            }
-        }
-        let next = if records.len() == limit {
-            last_key
-        } else {
-            None
-        };
-        Ok((records, next))
+        Self::records_from(&self.dataset(), zone, cursor, limit)
     }
-
-    /// List zones in key order.
-    ///
-    /// # Errors
-    /// Returns an error on malformed state (not expected).
+    pub(crate) fn records_from(
+        dataset: &Dataset,
+        zone: Option<&str>,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<StoredRrset>, Option<Vec<u8>>), StoreError> {
+        let prefix = zone
+            .filter(|z| !z.trim().is_empty())
+            .map(|z| key::encode_prefix(NS_RRSET, 0, 1, z))
+            .transpose()
+            .map_err(StoreError::Key)?;
+        let entries = dataset
+            .records
+            .iter()
+            .filter(|(k, _)| prefix.as_ref().is_none_or(|p| k[7..].starts_with(&p[7..])));
+        page(entries, NS_RRSET, cursor, limit)
+    }
+    /// List zones after an opaque zone key.
     pub fn list_zones(
         &self,
+        cursor: Option<&[u8]>,
         limit: usize,
     ) -> Result<(Vec<StoredZone>, Option<Vec<u8>>), StoreError> {
-        let limit = limit.clamp(1, 1_000);
-        let dataset = self.dataset();
-        let zones: Vec<StoredZone> = dataset.zones.values().take(limit).cloned().collect();
-        Ok((zones, None))
+        Self::zones_from(&self.dataset(), cursor, limit)
+    }
+    pub(crate) fn zones_from(
+        dataset: &Dataset,
+        cursor: Option<&[u8]>,
+        limit: usize,
+    ) -> Result<(Vec<StoredZone>, Option<Vec<u8>>), StoreError> {
+        page(dataset.zones.iter(), NS_ZONE, cursor, limit)
     }
 
     /// Look up a zone.
@@ -873,13 +946,12 @@ impl Store {
     /// # Errors
     /// Returns an invalid argument error for a malformed apex.
     pub fn get_zone(&self, apex: &str, class: u16) -> Result<Option<StoredZone>, StoreError> {
-        let canonical = key::canonical_name(apex)
-            .map_err(|err| StoreError::InvalidArgument(err.0.to_owned()))?;
+        let canonical = key::canonical_name(apex).map_err(StoreError::Key)?;
         let dataset = self.dataset();
         dataset
             .get_zone(&canonical, class)
             .map(|zone| zone.cloned())
-            .map_err(StoreError::InvalidArgument)
+            .map_err(StoreError::Key)
     }
 
     /// Reload the dataset from the LSM tree (executed by the storage
@@ -974,6 +1046,33 @@ impl Store {
     }
 }
 
+fn page<'a, T: Clone + 'a>(
+    entries: impl Iterator<Item = (&'a Vec<u8>, &'a T)>,
+    namespace: u8,
+    cursor: Option<&[u8]>,
+    limit: usize,
+) -> Result<(Vec<T>, Option<Vec<u8>>), StoreError> {
+    if let Some(bytes) = cursor {
+        let k = key::decode(bytes).map_err(StoreError::Key)?;
+        if k.namespace != namespace || k.view != 0 || (namespace == NS_ZONE && k.rtype != 6) {
+            return Err(invalid("invalid cursor"));
+        }
+    }
+    let limit = limit.clamp(1, 1000);
+    let mut result = Vec::new();
+    let mut last: Option<&Vec<u8>> = None;
+    for (k, v) in entries.filter(|(k, _)| cursor.is_none_or(|c| k.as_slice() > c)) {
+        if result.len() == limit {
+            return Ok((result, last.cloned()));
+        }
+        result.push(v.clone());
+        last = Some(k);
+    }
+    Ok((result, None))
+}
+fn recovery_required() -> StoreError {
+    StoreError::FailedPrecondition("pending commit requires reconciliation via reload".into())
+}
 fn invalid(message: impl Into<String>) -> StoreError {
     StoreError::InvalidArgument(message.into())
 }
@@ -1093,7 +1192,45 @@ fn decode_metadata(bytes: &[u8]) -> Result<(u64, u64), StoreError> {
     Ok((value.generation, value.rules_generation))
 }
 
+/// Borrow the unaffected rows while preparing the next serving index.
+pub(crate) struct Candidate<'a> {
+    base: &'a Dataset,
+    change: Option<(&'a Vec<u8>, &'a Mutation)>,
+    pub generation: u64,
+}
+impl<'a> Candidate<'a> {
+    pub(crate) fn snapshot(base: &'a Dataset) -> Self {
+        Self {
+            base,
+            change: None,
+            generation: base.generation,
+        }
+    }
+    pub(crate) fn records(&self) -> impl Iterator<Item = (&Vec<u8>, &StoredRrset)> {
+        let added = match self.change {
+            Some((key, Mutation::PutRecord(row))) => Some((key, row)),
+            _ => None,
+        };
+        self.base
+            .records
+            .iter()
+            .filter(|(k, _)| self.change.is_none_or(|(key, _)| key != *k))
+            .chain(added)
+    }
+    pub(crate) fn zones(&self) -> impl Iterator<Item = (&Vec<u8>, &StoredZone)> {
+        let added = match self.change {
+            Some((key, Mutation::AddZone(row))) => Some((key, row)),
+            _ => None,
+        };
+        self.base
+            .zones
+            .iter()
+            .filter(|(k, _)| self.change.is_none_or(|(key, _)| key != *k))
+            .chain(added)
+    }
+}
 struct PlannedCommit {
+    changed_key: Vec<u8>,
     batch: WriteBatch,
     new_record_count: usize,
     new_estimated_bytes: usize,
@@ -1108,7 +1245,7 @@ fn zone_entry_bytes(stored_key: &[u8], zone: &StoredZone) -> usize {
 }
 
 fn key_invalid(err: key::KeyError) -> StoreError {
-    StoreError::InvalidArgument(err.0.to_owned())
+    StoreError::Key(err)
 }
 
 /// Validate a mutation against the current dataset and build its durable
@@ -1128,6 +1265,7 @@ fn plan_mutation(
     let mut batch = WriteBatch::new();
     let mut new_record_count = current.record_count();
     let mut estimated: i128 = i128::try_from(current_estimated_bytes).unwrap_or(0);
+    let changed_key;
     match mutation {
         Mutation::PutRecord(rrset) => {
             let stored_key = key::encode(NS_RRSET, 0, rrset.class, &rrset.name, rrset.rtype)
@@ -1138,6 +1276,7 @@ fn plan_mutation(
                 new_record_count += 1;
             }
             estimated += i128::try_from(rrset_entry_bytes(&stored_key, rrset)).unwrap_or(0);
+            changed_key = stored_key.clone();
             batch.insert(stored_key, encode_rrset_value(rrset));
         }
         Mutation::DeleteRecord { name, rtype, class } => {
@@ -1149,6 +1288,7 @@ fn plan_mutation(
             };
             new_record_count -= 1;
             estimated -= i128::try_from(rrset_entry_bytes(&stored_key, old)).unwrap_or(0);
+            changed_key = stored_key.clone();
             batch.remove(stored_key);
         }
         Mutation::AddZone(zone) => {
@@ -1161,6 +1301,7 @@ fn plan_mutation(
                 )));
             }
             estimated += i128::try_from(zone_entry_bytes(&stored_key, zone)).unwrap_or(0);
+            changed_key = stored_key.clone();
             batch.insert(stored_key, encode_zone_value(zone));
         }
         Mutation::DeleteZone { apex, class } => {
@@ -1180,6 +1321,7 @@ fn plan_mutation(
                 )));
             }
             estimated -= i128::try_from(zone_entry_bytes(&stored_key, old)).unwrap_or(0);
+            changed_key = stored_key.clone();
             batch.remove(stored_key);
         }
         Mutation::ReplaceAll(imported) => {
@@ -1187,6 +1329,7 @@ fn plan_mutation(
             replacement.generation = generation;
             let batch = build_batch(current, &replacement, generation, rules_generation)?;
             return Ok(PlannedCommit {
+                changed_key: Vec::new(),
                 batch,
                 new_record_count: imported.record_count(),
                 new_estimated_bytes: imported.estimated_bytes(),
@@ -1200,6 +1343,7 @@ fn plan_mutation(
     let new_estimated_bytes =
         usize::try_from(estimated).map_err(|_| invalid("estimated dataset size underflow"))?;
     Ok(PlannedCommit {
+        changed_key,
         batch,
         new_record_count,
         new_estimated_bytes,
@@ -1216,12 +1360,12 @@ fn apply_mutation(
 ) -> Result<(), StoreError> {
     match mutation {
         Mutation::PutRecord(rrset) => {
-            dataset.put(rrset).map_err(StoreError::InvalidArgument)?;
+            dataset.put(rrset).map_err(StoreError::Key)?;
         }
         Mutation::DeleteRecord { name, rtype, class } => {
             let removed = dataset
                 .delete(&name, rtype, class)
-                .map_err(StoreError::InvalidArgument)?;
+                .map_err(StoreError::Key)?;
             if !removed {
                 return Err(StoreError::NotFound(format!(
                     "{name} type {rtype} class {class}"
@@ -1229,14 +1373,10 @@ fn apply_mutation(
             }
         }
         Mutation::AddZone(zone) => {
-            dataset
-                .put_zone(zone)
-                .map_err(StoreError::InvalidArgument)?;
+            dataset.put_zone(zone).map_err(StoreError::Key)?;
         }
         Mutation::DeleteZone { apex, class } => {
-            let removed = dataset
-                .delete_zone(&apex, class)
-                .map_err(StoreError::InvalidArgument)?;
+            let removed = dataset.delete_zone(&apex, class).map_err(StoreError::Key)?;
             if !removed {
                 return Err(StoreError::NotFound(format!("zone {apex}")));
             }
@@ -1290,39 +1430,72 @@ fn build_batch(
 }
 
 /// Load the complete dataset from the tree at `seqno`.
-fn load_dataset(tree: &AnyTree, seqno: SeqNo) -> Result<Dataset, StoreError> {
+fn load_dataset(
+    tree: &AnyTree,
+    seqno: SeqNo,
+    options: &StoreOptions,
+) -> Result<Dataset, StoreError> {
+    let mut left = options.max_dataset_bytes;
     let mut dataset = Dataset::default();
     if let Some(metadata) = tree.get(META_KEY, seqno)? {
+        if metadata.len() as u64 > left {
+            return Err(StoreError::ResourceExhausted(
+                "LSM metadata byte limit".into(),
+            ));
+        }
         let (generation, rules_generation) = decode_metadata(&metadata)?;
         dataset.generation = generation;
         dataset.rules_generation = rules_generation;
     }
     for guard in tree.prefix([NS_RRSET], seqno, None) {
+        if dataset.record_count() >= options.max_records as usize {
+            return Err(StoreError::ResourceExhausted("LSM record limit".into()));
+        }
         let (stored_key, value) = guard.into_inner()?;
+        if (stored_key.len() + value.len()) as u64 > left {
+            return Err(StoreError::ResourceExhausted("LSM byte limit".into()));
+        }
         let decoded = key::decode(&stored_key)
             .map_err(|err| invalid(format!("stored RRset key is invalid: {}", err.0)))?;
-        if decoded.namespace != NS_RRSET {
+        if decoded.namespace != NS_RRSET
+            || decoded.view != 0
+            || dataset.records.contains_key(stored_key.as_ref())
+        {
             return Err(invalid("RRset scan returned a non-RRset key"));
         }
+        let allocation = snapshot::rdata_cost(&value, 3)?;
+        left = left
+            .checked_sub((stored_key.len() + 96 + decoded.name.len()) as u64 + allocation)
+            .ok_or_else(|| StoreError::ResourceExhausted("LSM RRset byte limit".into()))?;
         let (ttl, rdatas, flags) = decode_rrset_value(&value)?;
-        dataset
-            .put(StoredRrset {
-                name: decoded.name,
-                rtype: decoded.rtype,
-                class: decoded.class,
-                ttl,
-                rdatas,
-                flags,
-            })
-            .map_err(StoreError::InvalidArgument)?;
+        let record = StoredRrset {
+            name: decoded.name,
+            rtype: decoded.rtype,
+            class: decoded.class,
+            ttl,
+            rdatas,
+            flags,
+        };
+        validate_rrset(&record)?;
+        dataset.put(record).map_err(StoreError::Key)?;
     }
     for guard in tree.prefix([NS_ZONE], seqno, None) {
         let (stored_key, value) = guard.into_inner()?;
+        if (stored_key.len() + value.len()) as u64 > left {
+            return Err(StoreError::ResourceExhausted("LSM byte limit".into()));
+        }
         let decoded = key::decode(&stored_key)
             .map_err(|err| invalid(format!("stored zone key is invalid: {}", err.0)))?;
-        if decoded.namespace != NS_ZONE {
+        if decoded.namespace != NS_ZONE
+            || decoded.view != 0
+            || decoded.rtype != 6
+            || dataset.zones.contains_key(stored_key.as_ref())
+        {
             return Err(invalid("zone scan returned a non-zone key"));
         }
+        left = left
+            .checked_sub((stored_key.len() + 64 + decoded.name.len()) as u64)
+            .ok_or_else(|| StoreError::ResourceExhausted("LSM zone byte limit".into()))?;
         let (apex, serial, authoritative, flags) = decode_zone_value(&value)?;
         if apex != decoded.name {
             return Err(invalid(format!(
@@ -1338,7 +1511,7 @@ fn load_dataset(tree: &AnyTree, seqno: SeqNo) -> Result<Dataset, StoreError> {
                 authoritative,
                 flags,
             })
-            .map_err(StoreError::InvalidArgument)?;
+            .map_err(StoreError::Key)?;
     }
     if dataset.generation == 0 && (!dataset.records.is_empty() || !dataset.zones.is_empty()) {
         return Err(invalid(
@@ -1348,9 +1521,8 @@ fn load_dataset(tree: &AnyTree, seqno: SeqNo) -> Result<Dataset, StoreError> {
     Ok(dataset)
 }
 
-fn validate_rrset(record: &StoredRrset) -> Result<(), StoreError> {
-    let canonical = key::canonical_name(&record.name)
-        .map_err(|err| StoreError::InvalidArgument(err.0.to_owned()))?;
+pub(super) fn validate_rrset(record: &StoredRrset) -> Result<(), StoreError> {
+    let canonical = key::canonical_name(&record.name).map_err(StoreError::Key)?;
     if canonical != record.name {
         return Err(StoreError::InvalidArgument(format!(
             "record name {} is not canonical ({canonical})",
@@ -1415,13 +1587,42 @@ mod tests {
     }
 
     #[test]
+    fn pending_installed_batch_requires_reconciliation() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (engine, _) = Engine::open(options(dir.path())).expect("open");
+        let shared = SharedState::new(dir.path().to_owned());
+        let mutation = Mutation::PutRecord(rrset("pending.example"));
+        let plan = plan_mutation(&engine.dataset(), 0, &mutation, 1).expect("plan");
+        let seq = engine.seqno.next();
+        engine.inner.lock().expect("lock").pending = Some((seq, 1));
+        engine.tree().apply_batch(plan.batch, seq).expect("apply");
+        engine.tree().flush_active_memtable(0).expect("install");
+        assert!(engine.commit_mutation(&shared, None, mutation).is_err());
+        assert!(engine.flush().is_err());
+        assert!(engine.compact().is_err());
+        assert_eq!(engine.dataset().generation, 0);
+        let restored = engine.reload().expect("recover");
+        assert_eq!(restored.generation, 1);
+        assert_eq!(restored.record_count(), 1);
+        assert_eq!(
+            engine.inner.lock().expect("lock").estimated_bytes,
+            restored.estimated_bytes()
+        );
+        engine.shutdown();
+        let reopened = Store::open(options(dir.path())).expect("reopen").store;
+        assert_eq!(reopened.generation(), 1);
+        assert_eq!(reopened.dataset().record_count(), 1);
+        reopened.shutdown().expect("shutdown");
+    }
+
+    #[test]
     fn commit_survives_reopen() {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::open(options(dir.path())).expect("open").store;
         store.put_record(rrset("a.example"), None).expect("put");
         store.put_record(rrset("b.example"), None).expect("put");
         assert_eq!(store.generation(), 2);
-        drop(store);
+        store.shutdown().expect("shutdown");
         let reopened = Store::open(options(dir.path())).expect("reopen").store;
         assert_eq!(reopened.generation(), 2);
         assert_eq!(reopened.dataset().record_count(), 2);
@@ -1525,7 +1726,10 @@ mod tests {
         }
         assert_eq!(store.generation(), 20);
         assert_eq!(store.dataset().record_count(), 20);
-        drop(store);
+        Arc::try_unwrap(store)
+            .expect("sole owner")
+            .shutdown()
+            .expect("shutdown");
         let reopened = Store::open(options(dir.path())).expect("reopen").store;
         assert_eq!(reopened.generation(), 20);
         assert_eq!(reopened.dataset().record_count(), 20);
@@ -1578,5 +1782,44 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let store = Store::open(options(dir.path())).expect("open").store;
         assert!(store.put_record(rrset("UPPER.example"), None).is_err());
+    }
+    #[test]
+    fn class_independent_subtree_and_zone_cursors() {
+        let dir = tempfile::tempdir().expect("dir");
+        let store = Store::open(options(dir.path())).expect("open").store;
+        for class in [1, 3] {
+            let mut record = rrset("x.lan");
+            record.class = class;
+            store.put_record(record, None).expect("record");
+            store
+                .add_zone(
+                    StoredZone {
+                        apex: "Lan.".into(),
+                        class,
+                        serial: 1,
+                        authoritative: true,
+                        flags: 0,
+                    },
+                    None,
+                )
+                .expect("zone");
+        }
+        let (rows, next) = store.list_records(Some("LAN"), None, 1).expect("list");
+        assert_eq!(rows[0].class, 1);
+        assert_eq!(
+            store
+                .list_records(Some("lan"), next.as_deref(), 1)
+                .expect("next")
+                .0[0]
+                .class,
+            3
+        );
+        let (_, cursor) = store.list_zones(None, 1).expect("zones");
+        let (zones, end) = store.list_zones(cursor.as_deref(), 1).expect("next");
+        assert_eq!(zones[0].apex, "lan");
+        assert_eq!(zones[0].class, 3);
+        assert!(end.is_none());
+        assert!(store.list_zones(Some(b"bad"), 1).is_err());
+        store.reload().expect("reload");
     }
 }

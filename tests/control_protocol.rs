@@ -72,7 +72,7 @@ fn rpc(socket: &Path, body: request::Body) -> pb::Response {
 
 fn record_request(action: pb::record_request::Action, record: pb::Record) -> request::Body {
     request::Body::Record(Box::new(RecordRequest {
-        action: action.into(),
+        action: Some(action.into()),
         record: Some(record).into(),
         ..Default::default()
     }))
@@ -137,17 +137,17 @@ fn record_mutation_round_trip_and_generation() {
         protocol_version: PROTOCOL_VERSION,
         request_id: 8,
         body: Some(request::Body::Record(Box::new(RecordRequest {
-            action: pb::record_request::Action::Put.into(),
+            action: Some(pb::record_request::Action::Put.into()),
             record: Some(sample_record("www.example.lan", "192.0.2.9")).into(),
-            expected_generation: 0,
+            expected_generation: None,
             ..Default::default()
         }))),
         ..Default::default()
     };
-    // expected_generation 0 means "no check" in this protocol; use 99 instead.
+    // Explicit zero must conflict once the generation advances.
     let mut stale_body = stale.body.expect("body");
     if let request::Body::Record(inner) = &mut stale_body {
-        inner.expected_generation = 99;
+        inner.expected_generation = Some(0);
     }
     let stale_request = Request {
         body: Some(stale_body),

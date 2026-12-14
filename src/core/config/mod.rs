@@ -98,8 +98,7 @@ impl Default for ServerConfig {
 pub struct AclConfig {
     #[serde(default = "default_allow")]
     pub allow: Vec<String>,
-    #[serde(default = "default_per_client_qps")]
-    pub per_client_qps: u32,
+
     #[serde(default = "default_bucket_burst")]
     pub burst: u32,
 }
@@ -108,7 +107,7 @@ impl Default for AclConfig {
     fn default() -> Self {
         Self {
             allow: default_allow(),
-            per_client_qps: default_per_client_qps(),
+
             burst: default_bucket_burst(),
         }
     }
@@ -495,6 +494,13 @@ impl From<toml::de::Error> for ConfigError {
     }
 }
 
+const MAX_CONFIG_BYTES: usize = 65536;
+const MAX_INCLUDES: usize = 64;
+fn read_config(path: &Path, left: &mut usize) -> Result<String, ConfigError> {
+    let text = crate::io::read_text(path, *left)?;
+    *left -= text.len();
+    Ok(text)
+}
 impl Config {
     /// Load a TOML file and merge `conf.d/*.toml` from its directory.
     ///
@@ -502,19 +508,26 @@ impl Config {
     /// Returns [`ConfigError`] on I/O, syntax or validation failure.
     pub fn load(path: impl AsRef<Path>) -> Result<Self, ConfigError> {
         let path = path.as_ref();
-        let text = fs::read_to_string(path)?;
+        let mut left = MAX_CONFIG_BYTES;
+        let text = read_config(path, &mut left)?;
         let mut value: toml::Value = toml::from_str(&text)?;
         if let Some(parent) = path.parent() {
             let conf_dir = parent.join("conf.d");
             if conf_dir.is_dir() {
                 let mut entries: Vec<PathBuf> = fs::read_dir(&conf_dir)?
-                    .filter_map(Result::ok)
-                    .map(|entry| entry.path())
-                    .filter(|entry| entry.extension().is_some_and(|ext| ext == "toml"))
-                    .collect();
+                    .map(|entry| entry.map(|e| e.path()))
+                    .filter(|r| {
+                        r.as_ref()
+                            .map_or(true, |p| p.extension().is_some_and(|e| e == "toml"))
+                    })
+                    .take(MAX_INCLUDES + 1)
+                    .collect::<Result<_, _>>()?;
+                if entries.len() > MAX_INCLUDES {
+                    return Err(ConfigError::Invalid("too many includes".into()));
+                }
                 entries.sort();
                 for entry in entries {
-                    let overlay_text = fs::read_to_string(&entry)?;
+                    let overlay_text = read_config(&entry, &mut left)?;
                     let overlay: toml::Value = toml::from_str(&overlay_text)?;
                     merge_values(&mut value, overlay);
                 }
@@ -575,6 +588,9 @@ impl Config {
             return Err(ConfigError::Invalid(
                 "server.query_log_entries must be at most 65536".to_owned(),
             ));
+        }
+        if self.acl.allow.is_empty() {
+            return Err(ConfigError::Invalid("acl.allow is empty".into()));
         }
         for entry in &self.acl.allow {
             let net = entry
@@ -708,6 +724,9 @@ impl Config {
     /// # Errors
     /// Returns [`ConfigError`] on syntax or validation failure.
     pub fn from_toml_str(text: &str) -> Result<Self, ConfigError> {
+        if text.len() > MAX_CONFIG_BYTES {
+            return Err(ConfigError::Invalid("configuration too large".into()));
+        }
         let config: Self = toml::from_str(text)?;
         config.validate()?;
         Ok(config)
@@ -859,9 +878,6 @@ fn default_allow() -> Vec<String> {
         "::1/128".to_owned(),
     ]
 }
-fn default_per_client_qps() -> u32 {
-    50
-}
 fn default_bucket_burst() -> u32 {
     100
 }
@@ -928,6 +944,9 @@ fn default_fs_type() -> String {
 fn default_ubi_device() -> String {
     "ubi0".to_owned()
 }
+pub fn level_from(text: &str) -> log::LevelFilter {
+    text.parse().unwrap_or(log::LevelFilter::Info)
+}
 fn default_log_level() -> String {
     "info".to_owned()
 }
@@ -972,7 +991,7 @@ path = "/tmp/dnxpro-test-store"
 
     #[test]
     fn unknown_keys_are_rejected() {
-        let text = format!("{MINIMAL}\n[server]\nnot_a_key = 1\n");
+        let text = MINIMAL.replace("[server]", "[server]\nnot_a_key = 1");
         assert!(Config::from_toml_str(&text).is_err());
     }
 

@@ -216,6 +216,16 @@ fn failover_skips_blackhole_upstream() {
     );
     assert_eq!(response.answers.len(), 1);
     server.stop().expect("stop");
+    blackhole.set_nonblocking(true).expect("nonblocking");
+    let mut buf = [0; 4096];
+    let n = blackhole.recv(&mut buf).expect("first attempt");
+    let q = codec::parse(&buf[..n]).expect("question");
+    assert_eq!(
+        q.questions,
+        codec::parse(&query_bytes(0x3333, "example.com"))
+            .expect("query")
+            .questions
+    );
     drop(blackhole);
     stop.store(true, Ordering::SeqCst);
     let _ = handle.join();

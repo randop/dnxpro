@@ -19,6 +19,7 @@ use crate::storage::model::Dataset;
 /// One locally answered query.
 #[derive(Clone, Debug)]
 pub struct LocalAnswer {
+    pub soa: Option<Record>,
     /// Answer records.
     pub records: Vec<Record>,
     /// Response code (0 = NOERROR, 3 = NXDOMAIN).
@@ -61,7 +62,7 @@ pub struct LocalIndex {
     /// Encoded storage keys (namespace 0x01) to stored RRsets.
     records: BTreeMap<Vec<u8>, crate::storage::model::StoredRrset>,
     zones: Vec<ZoneRule>,
-    hosts: BTreeMap<String, Vec<IpAddr>>,
+    hosts: BTreeMap<Vec<u8>, Vec<IpAddr>>,
     reverse: BTreeMap<IpAddr, Vec<String>>,
     overrides: Vec<Override>,
     local_ttl: u32,
@@ -77,16 +78,27 @@ impl LocalIndex {
     /// Returns a message when the configured RAM cap would be exceeded or a
     /// hosts/address entry is invalid.
     pub fn build(dataset: &Dataset, config: &Config) -> Result<Self, String> {
+        Self::build_candidate(&crate::storage::store::Candidate::snapshot(dataset), config)
+    }
+    pub(super) fn build_candidate(
+        dataset: &crate::storage::store::Candidate<'_>,
+        config: &Config,
+    ) -> Result<Self, String> {
         let mut records = BTreeMap::new();
-        for (key, record) in &dataset.records {
+        for (key, record) in dataset.records() {
             if record.class != codec::CLASS_IN {
                 continue;
+            }
+            for bytes in &record.rdatas {
+                codec::validate_rdata(record.rtype, bytes).map_err(|e| e.to_string())?;
             }
             records.insert(key.clone(), record.clone());
         }
 
-        let mut zones = Vec::with_capacity(dataset.zones.len());
-        for zone in dataset.zones.values() {
+        let mut zones = Vec::new();
+        let mut zone_bytes = 0;
+        for (key, zone) in dataset.zones() {
+            zone_bytes += key.len() + zone.apex.len() + 64;
             if zone.class != codec::CLASS_IN {
                 continue;
             }
@@ -105,14 +117,8 @@ impl LocalIndex {
                 .then_with(|| left.apex.cmp(&right.apex))
         });
 
-        let mut hosts: BTreeMap<String, Vec<IpAddr>> = BTreeMap::new();
+        let mut hosts: BTreeMap<Vec<u8>, Vec<IpAddr>> = BTreeMap::new();
         let mut reverse: BTreeMap<IpAddr, Vec<String>> = BTreeMap::new();
-        for path in &config.local.hosts_files {
-            let text = std::fs::read_to_string(path)
-                .map_err(|err| format!("reading hosts file {path}: {err}"))?;
-            parse_hosts(&text, &mut hosts, &mut reverse)?;
-        }
-
         let mut overrides = Vec::with_capacity(config.local.addresses.len());
         for AddressConfig { name, addr } in &config.local.addresses {
             let trimmed = name.trim().trim_start_matches('.');
@@ -144,20 +150,25 @@ impl LocalIndex {
             .iter()
             .map(|(key, value)| key.len() + value.estimated_bytes())
             .sum::<usize>()
-            + dataset
-                .zones
-                .iter()
-                .map(|(key, zone)| key.len() + zone.apex.len() + 64)
-                .sum::<usize>()
-            + hosts
-                .iter()
-                .map(|(name, addrs)| name.len() + 32 + addrs.len() * 24)
-                .sum::<usize>()
+            + zone_bytes
             + overrides
                 .iter()
                 .map(|entry| entry.name.to_ascii().len() + 32 + entry.addresses.len() * 24)
                 .sum::<usize>();
-        if estimated_bytes > config.admin_index.ram_bytes as usize {
+        let mut estimated_bytes = estimated_bytes;
+        for path in &config.local.hosts_files {
+            let text = crate::io::read_text(path.as_ref(), 1024 * 1024)
+                .map_err(|err| format!("reading hosts file {path}: {err}"))?;
+            parse_hosts(
+                &text,
+                &mut hosts,
+                &mut reverse,
+                &mut estimated_bytes,
+                config.admin_index.ram_bytes,
+            )?;
+        }
+
+        if estimated_bytes as u64 > config.admin_index.ram_bytes {
             return Err(format!(
                 "local index needs {estimated_bytes} bytes, cap is {}; raise admin_index.ram_bytes or reduce data",
                 config.admin_index.ram_bytes
@@ -211,10 +222,7 @@ impl LocalIndex {
     /// Look up a name and type.
     #[must_use]
     pub fn lookup(&self, name: &Name, qtype: u16) -> LocalLookup {
-        let text = name.to_ascii();
-        let name_exists = self.hosts.contains_key(&text)
-            || self.records.values().any(|record| record.name == text);
-
+        let text = owner_key(name);
         // 1. Hosts entries.
         if qtype == codec::rtype::A || qtype == codec::rtype::AAAA || qtype == codec::rtype::ANY {
             if let Some(addresses) = self.hosts.get(&text) {
@@ -229,6 +237,7 @@ impl LocalIndex {
                     .collect::<Vec<_>>();
                 if !records.is_empty() {
                     return LocalLookup::Answer(LocalAnswer {
+                        soa: None,
                         records,
                         rcode: 0,
                         authoritative: true,
@@ -241,7 +250,7 @@ impl LocalIndex {
 
         // 2. Reverse synthesis for hosts entries.
         if qtype == codec::rtype::PTR || qtype == codec::rtype::ANY {
-            if let Some(address) = reverse_name_to_ip(&text) {
+            if let Some(address) = reverse_address(name) {
                 if let Some(names) = self.reverse.get(&address) {
                     let records = names
                         .iter()
@@ -257,6 +266,7 @@ impl LocalIndex {
                         .collect::<Vec<_>>();
                     if !records.is_empty() {
                         return LocalLookup::Answer(LocalAnswer {
+                            soa: None,
                             records,
                             rcode: 0,
                             authoritative: true,
@@ -273,6 +283,7 @@ impl LocalIndex {
         if !admin.is_empty() {
             let zone = self.matching_zone(name).map(|rule| rule.apex_text.clone());
             return LocalLookup::Answer(LocalAnswer {
+                soa: None,
                 records: admin,
                 rcode: 0,
                 authoritative: true,
@@ -300,6 +311,7 @@ impl LocalIndex {
                     .collect::<Vec<_>>();
                 if !records.is_empty() {
                     return LocalLookup::Answer(LocalAnswer {
+                        soa: None,
                         records,
                         rcode: 0,
                         authoritative: true,
@@ -310,6 +322,7 @@ impl LocalIndex {
                 // An override for this suffix with the wrong family is NODATA,
                 // not a forward.
                 return LocalLookup::Answer(LocalAnswer {
+                    soa: None,
                     records: Vec::new(),
                     rcode: 0,
                     authoritative: true,
@@ -321,23 +334,36 @@ impl LocalIndex {
 
         // 5. Zone policy for a miss.
         if let Some(zone) = self.matching_zone(name) {
-            let rcode = if name_exists || qtype == codec::rtype::ANY {
-                // Existing node without the requested type: NODATA.
-                0
-            } else if zone.authoritative {
-                3
-            } else {
+            if !zone.authoritative {
                 return LocalLookup::Forward;
-            };
-            if rcode == 3 || name_exists {
-                return LocalLookup::Answer(LocalAnswer {
-                    records: Vec::new(),
-                    rcode,
-                    authoritative: zone.authoritative,
-                    source: "zone",
-                    zone: Some(zone.apex_text.clone()),
-                });
             }
+            let prefix = owner_prefix(name);
+            let exists = zone.apex.label_count() == name.label_count()
+                || self
+                    .records
+                    .range(prefix.clone()..)
+                    .next()
+                    .is_some_and(|(k, _)| k.starts_with(&prefix))
+                || self
+                    .hosts
+                    .range(text.clone()..)
+                    .next()
+                    .is_some_and(|(k, _)| k.starts_with(&text));
+            let soa = if exists {
+                None
+            } else {
+                self.admin_answer(&zone.apex, codec::rtype::SOA)
+                    .into_iter()
+                    .find(|r| r.rtype == codec::rtype::SOA && r.name == zone.apex)
+            };
+            return LocalLookup::Answer(LocalAnswer {
+                records: vec![],
+                soa,
+                rcode: if exists { 0 } else { 3 },
+                authoritative: true,
+                source: "zone",
+                zone: Some(zone.apex_text.clone()),
+            });
         }
         LocalLookup::Forward
     }
@@ -347,14 +373,16 @@ impl LocalIndex {
         let mut current = name.clone();
         let mut seen = BTreeSet::new();
         for _ in 0..8 {
-            let text = current.to_ascii();
-            if !seen.insert(text.clone()) {
+            let mut prefix = owner_prefix(&current);
+            prefix.push(0);
+            if !seen.insert(prefix.clone()) {
                 break;
             }
             let at_node = self
                 .records
-                .values()
-                .filter(|record| record.name == text)
+                .range(prefix.clone()..)
+                .take_while(|(k, _)| k.starts_with(&prefix))
+                .map(|(_, rr)| rr)
                 .collect::<Vec<_>>();
             if at_node.is_empty() {
                 break;
@@ -452,10 +480,31 @@ fn address_record(name: &Name, address: IpAddr, ttl: u32) -> Option<Record> {
     })
 }
 
+fn owner_key(name: &Name) -> Vec<u8> {
+    let mut key = Vec::with_capacity(name.wire_len());
+    for label in name.labels().iter().rev() {
+        key.push(label.len() as u8);
+        key.extend(label.iter().map(u8::to_ascii_lowercase));
+    }
+    key
+}
+fn owner_prefix(name: &Name) -> Vec<u8> {
+    let mut key = vec![NS_RRSET, 0, 0, 0, 0, 0, 1];
+    key.extend(owner_key(name));
+    key
+}
+pub(super) fn reverse_address(name: &Name) -> Option<IpAddr> {
+    if name.labels().iter().any(|l| l.contains(&b'.')) {
+        return None;
+    }
+    reverse_name_to_ip(&name.to_ascii())
+}
 fn parse_hosts(
     text: &str,
-    hosts: &mut BTreeMap<String, Vec<IpAddr>>,
+    hosts: &mut BTreeMap<Vec<u8>, Vec<IpAddr>>,
     reverse: &mut BTreeMap<IpAddr, Vec<String>>,
+    used: &mut usize,
+    cap: u64,
 ) -> Result<(), String> {
     for (line_number, line) in text.lines().enumerate() {
         let line = line.split('#').next().unwrap_or("").trim();
@@ -479,8 +528,14 @@ fn parse_hosts(
                     line_number + 1
                 ));
             };
+            let cost = name.wire_len() * 2 + 128;
+            let next = used.checked_add(cost).ok_or("hosts size overflow")?;
+            if next as u64 > cap {
+                return Err("hosts exceed local index RAM cap".into());
+            }
+            *used = next;
             let text = name.to_ascii();
-            hosts.entry(text.clone()).or_default().push(address);
+            hosts.entry(owner_key(&name)).or_default().push(address);
             reverse.entry(address).or_default().push(text);
         }
     }

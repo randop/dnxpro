@@ -33,6 +33,8 @@ const HEADER_LEN: usize = 8 + 4 + 8 + 4 + 4;
 /// Snapshot codec failure.
 #[derive(Debug)]
 pub enum SnapshotError {
+    Key(super::key::KeyError),
+    Zone(super::model::ZoneError),
     /// File is shorter than the fixed header.
     Truncated,
     /// Magic bytes do not match.
@@ -52,6 +54,8 @@ pub enum SnapshotError {
 impl std::fmt::Display for SnapshotError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Key(e) => e.fmt(f),
+            Self::Zone(e) => e.fmt(f),
             Self::Truncated => f.write_str("snapshot header truncated"),
             Self::BadMagic => f.write_str("snapshot magic mismatch"),
             Self::UnsupportedVersion(version) => {
@@ -119,6 +123,62 @@ pub fn encode(dataset: &Dataset) -> Result<Vec<u8>, SnapshotError> {
 /// Returns [`SnapshotError`] for any truncation, checksum, schema or
 /// consistency failure.
 pub fn decode(bytes: &[u8]) -> Result<Dataset, SnapshotError> {
+    decode_bounded(bytes, 10_000, 2 * 1024 * 1024)
+}
+// Walk length-delimited fields without allocating Buffa repeated fields first.
+fn fields(
+    mut data: &[u8],
+    scalars: &[u64],
+    mut visit: impl FnMut(u64, &[u8]) -> Result<(), SnapshotError>,
+) -> Result<(), SnapshotError> {
+    fn varint(data: &mut &[u8]) -> Result<u64, SnapshotError> {
+        buffa::encoding::decode_varint(data).map_err(|_| SnapshotError::BadLength)
+    }
+    while !data.is_empty() {
+        let tag = varint(&mut data)?;
+        match tag & 7 {
+            0 if scalars.contains(&(tag >> 3)) => {
+                varint(&mut data)?;
+            }
+            2 => {
+                let n =
+                    usize::try_from(varint(&mut data)?).map_err(|_| SnapshotError::BadLength)?;
+                let (field, rest) = data.split_at_checked(n).ok_or(SnapshotError::BadLength)?;
+                visit(tag >> 3, field)?;
+                data = rest;
+            }
+            _ => return Err(SnapshotError::BadLength),
+        }
+    }
+    Ok(())
+}
+pub(super) fn rdata_cost(data: &[u8], field: u64) -> Result<u64, SnapshotError> {
+    let mut count = 0;
+    let mut cost = 0;
+    let scalars: &[u64] = if field == 3 {
+        &[1, 2, 4]
+    } else {
+        &[2, 3, 4, 6]
+    };
+    fields(data, scalars, |id, item| {
+        if id == field {
+            count += 1;
+            if count > 256 || item.len() > 65535 {
+                return Err(SnapshotError::BadLength);
+            }
+            cost += (item.len() + size_of::<Vec<u8>>()) as u64;
+        } else if field == 3 || id != 1 || item.len() > 254 {
+            return Err(SnapshotError::BadLength);
+        }
+        Ok(())
+    })?;
+    Ok(cost)
+}
+pub(super) fn decode_bounded(
+    bytes: &[u8],
+    mut records: u32,
+    mut budget: u64,
+) -> Result<Dataset, SnapshotError> {
     if bytes.len() < HEADER_LEN {
         return Err(SnapshotError::Truncated);
     }
@@ -161,6 +221,33 @@ pub fn decode(bytes: &[u8]) -> Result<Dataset, SnapshotError> {
     if crc32c::crc32c(payload) != checksum {
         return Err(SnapshotError::BadChecksum);
     }
+    fields(payload, &[1, 2, 3, 6], |id, row| {
+        let mut name = 0;
+        fields(
+            row,
+            if id == 4 { &[2, 3, 4, 6] } else { &[2, 3, 4] },
+            |f, v| {
+                if f == 1 && v.len() <= 254 {
+                    name += v.len();
+                } else if id != 4 || f != 5 {
+                    return Err(SnapshotError::BadLength);
+                }
+                Ok(())
+            },
+        )?;
+        let cost = match id {
+            4 => {
+                records = records.checked_sub(1).ok_or(SnapshotError::BadLength)?;
+                107 + rdata_cost(row, 5)?
+            }
+            5 => 75,
+            _ => return Err(SnapshotError::BadLength),
+        };
+        budget = budget
+            .checked_sub(cost + 2 * name as u64)
+            .ok_or(SnapshotError::BadLength)?;
+        Ok(())
+    })?;
     let message = ProtoSnapshot::decode_from_slice(payload)
         .map_err(|err| SnapshotError::Decode(err.to_string()))?;
     if message.schema_version != SCHEMA_VERSION {
@@ -197,8 +284,7 @@ pub fn decode(bytes: &[u8]) -> Result<Dataset, SnapshotError> {
                 "RDATA value exceeds 65535 bytes".to_owned(),
             ));
         }
-        let name = super::key::canonical_name(&record.name)
-            .map_err(|err| SnapshotError::Invalid(err.to_string()))?;
+        let name = super::key::canonical_name(&record.name).map_err(SnapshotError::Key)?;
         let rrset = StoredRrset {
             name,
             rtype,
@@ -207,8 +293,9 @@ pub fn decode(bytes: &[u8]) -> Result<Dataset, SnapshotError> {
             rdatas: record.rdata,
             flags: record.flags,
         };
+        super::store::validate_rrset(&rrset).map_err(|e| SnapshotError::Invalid(e.to_string()))?;
         let key = super::key::encode(NS_RRSET, 0, class, &rrset.name, rtype)
-            .map_err(|err| SnapshotError::Invalid(err.to_string()))?;
+            .map_err(SnapshotError::Key)?;
         if dataset.records.insert(key, rrset).is_some() {
             return Err(SnapshotError::Invalid(
                 "duplicate record key in snapshot".to_owned(),
@@ -216,9 +303,9 @@ pub fn decode(bytes: &[u8]) -> Result<Dataset, SnapshotError> {
         }
     }
     for zone in message.zones {
-        let zone = StoredZone::from_proto(ProtoZone { ..zone }).map_err(SnapshotError::Invalid)?;
+        let zone = StoredZone::from_proto(ProtoZone { ..zone }).map_err(SnapshotError::Zone)?;
         let key = super::key::encode(super::key::NS_ZONE, 0, zone.class, &zone.apex, 6)
-            .map_err(|err| SnapshotError::Invalid(err.to_string()))?;
+            .map_err(SnapshotError::Key)?;
         if dataset.zones.insert(key, zone).is_some() {
             return Err(SnapshotError::Invalid(
                 "duplicate zone key in snapshot".to_owned(),
@@ -320,5 +407,19 @@ mod tests {
             decoded.records.values().next().expect("record").name,
             "upper.example"
         );
+    }
+    #[test]
+    fn restore_limits_and_invalid_records() {
+        let bytes = encode(&dataset()).expect("encode");
+        assert!(decode_bounded(&bytes, 0, 4096).is_err());
+        assert!(decode_bounded(&bytes, 1, 32).is_err());
+        for (name, class, rtype) in [("..", 1, 1), ("test", 0, 1), ("test", 1, 0)] {
+            let mut data = dataset();
+            let rr = data.records.values_mut().next().expect("record");
+            rr.name = name.into();
+            rr.class = class;
+            rr.rtype = rtype;
+            assert!(decode(&encode(&data).expect("encode")).is_err());
+        }
     }
 }

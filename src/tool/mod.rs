@@ -9,8 +9,8 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use crate::core::codec;
 use crate::io::control_client::{call, PROTOCOL_VERSION};
+use crate::io::dns as codec;
 use crate::proto::control::{
     self as pb, request, response, CacheRequest, ConfigRequest, LogRequest, QueryRequest,
     RecordRequest, Request, Response, RuleRequest, ShutdownRequest, StatusCode, StorageRequest,
@@ -200,9 +200,9 @@ fn print_usage() {
            stats [--watch N]\n\
            query NAME [TYPE] [--client IP] [--trace]\n\
            cache stat | flush [NAME|--all] | dump [--limit N] [--name FILTER]\n\
-           record put NAME TYPE TTL RDATA... | get NAME [TYPE] | del NAME [TYPE]\n\
+           record put NAME TYPE TTL RDATA... [--generation N] | get NAME [TYPE] | del NAME [TYPE] [--generation N]\n\
                   list [--zone ZONE] [--limit N] [--cursor HEX]\n\
-           zone add APEX [SERIAL] [--not-authoritative] | show APEX | del APEX | list\n\
+           zone add APEX [SERIAL] [--not-authoritative] | show APEX | del APEX | list [LIMIT] [--cursor HEX]\n\
            rule list|add|set|del|test|import-list   (deferred; reports UNIMPLEMENTED)\n\
            upstream list | health [ID]\n\
            config show | reload | check FILE\n\
@@ -484,7 +484,8 @@ fn record(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
         .first()
         .map(String::as_str)
         .ok_or_else(|| ToolError::usage("record requires put, get, del or list"))?;
-    let rest = &args[1..];
+    let (generation, positionals) = generation_flag(&args[1..])?;
+    let rest = positionals.as_slice();
     let (body_action, record_payload) = match action {
         "put" => {
             let name = rest
@@ -502,12 +503,7 @@ fn record(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
             let ttl = ttl_text
                 .parse::<u32>()
                 .map_err(|_| ToolError::usage("TTL must be an integer"))?;
-            let rdata: Vec<String> = rest
-                .iter()
-                .skip(3)
-                .filter(|value| !value.starts_with("--generation"))
-                .cloned()
-                .collect();
+            let rdata: Vec<String> = rest.iter().skip(3).cloned().collect();
             if rdata.is_empty() {
                 return Err(ToolError::usage(
                     "record put requires at least one RDATA value",
@@ -525,7 +521,7 @@ fn record(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
                         ..Default::default()
                     })
                     .into(),
-                    expected_generation: generation_flag(rest),
+                    expected_generation: generation,
                     ..Default::default()
                 },
             )
@@ -572,7 +568,7 @@ fn record(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
                         ..Default::default()
                     })
                     .into(),
-                    expected_generation: generation_flag(rest),
+                    expected_generation: generation,
                     ..Default::default()
                 },
             )
@@ -632,7 +628,7 @@ fn record(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
     let response = request(
         globals,
         request::Body::Record(Box::new(RecordRequest {
-            action: body_action.into(),
+            action: Some(body_action.into()),
             ..record_payload
         })),
     )?;
@@ -663,7 +659,8 @@ fn zone(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
         .first()
         .map(String::as_str)
         .ok_or_else(|| ToolError::usage("zone requires add, show, del or list"))?;
-    let rest = &args[1..];
+    let (generation, positionals) = generation_flag(&args[1..])?;
+    let rest = positionals.as_slice();
     let payload = match action {
         "add" => {
             let apex = rest
@@ -675,7 +672,7 @@ fn zone(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or(1);
             ZoneRequest {
-                action: pb::zone_request::Action::Add.into(),
+                action: Some(pb::zone_request::Action::Add.into()),
                 zone: Some(pb::Zone {
                     apex,
                     class: u32::from(codec::CLASS_IN),
@@ -684,7 +681,7 @@ fn zone(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
                     ..Default::default()
                 })
                 .into(),
-                expected_generation: generation_flag(rest),
+                expected_generation: generation,
                 ..Default::default()
             }
         }
@@ -694,7 +691,7 @@ fn zone(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
                 .cloned()
                 .ok_or_else(|| ToolError::usage("zone show requires an apex"))?;
             ZoneRequest {
-                action: pb::zone_request::Action::Show.into(),
+                action: Some(pb::zone_request::Action::Show.into()),
                 zone: Some(pb::Zone {
                     apex,
                     class: u32::from(codec::CLASS_IN),
@@ -710,19 +707,31 @@ fn zone(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
                 .cloned()
                 .ok_or_else(|| ToolError::usage("zone del requires an apex"))?;
             ZoneRequest {
-                action: pb::zone_request::Action::Delete.into(),
+                action: Some(pb::zone_request::Action::Delete.into()),
                 zone: Some(pb::Zone {
                     apex,
                     class: u32::from(codec::CLASS_IN),
                     ..Default::default()
                 })
                 .into(),
-                expected_generation: generation_flag(rest),
+                expected_generation: generation,
                 ..Default::default()
             }
         }
         "list" => ZoneRequest {
-            action: pb::zone_request::Action::List.into(),
+            action: Some(pb::zone_request::Action::List.into()),
+            cursor: rest
+                .iter()
+                .position(|s| s == "--cursor")
+                .map(|i| {
+                    decode_hex(
+                        rest.get(i + 1)
+                            .ok_or_else(|| ToolError::usage("missing cursor"))?,
+                    )
+                    .map_err(ToolError::usage)
+                })
+                .transpose()?
+                .unwrap_or_default(),
             limit: rest
                 .first()
                 .and_then(|value| value.parse::<u32>().ok())
@@ -742,6 +751,9 @@ fn zone(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
     let Some(response::Body::Zone(body)) = response.body else {
         return Err(ToolError::server("server returned an unexpected body"));
     };
+    if !body.next_cursor.is_empty() {
+        println!("next-cursor={}", encode_hex(&body.next_cursor));
+    }
     for zone in &body.zones {
         println!(
             "{} class={} serial={} authoritative={} records={}",
@@ -835,8 +847,11 @@ fn config(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
             let path = args
                 .get(1)
                 .ok_or_else(|| ToolError::usage("config check requires a file"))?;
-            let text = std::fs::read_to_string(path)
-                .map_err(|error| ToolError::usage(format!("reading {path}: {error}")))?;
+            let text = crate::io::read_text(
+                std::path::Path::new(path),
+                crate::io::control_client::MAX_REQUEST_FRAME,
+            )
+            .map_err(|error| ToolError::usage(format!("reading {path}: {error}")))?;
             ConfigRequest {
                 action: pb::config_request::Action::Check.into(),
                 toml: text,
@@ -895,6 +910,7 @@ fn storage(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
                     pb::storage_request::Action::Import.into()
                 },
                 path: path.clone(),
+                expected_generation: generation_flag(&args[2..])?.0,
                 ..Default::default()
             }
         }
@@ -925,7 +941,7 @@ fn log_command(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
     let action = args.first().map(String::as_str).unwrap_or("tail");
     let payload = match action {
         "level" => LogRequest {
-            action: pb::log_request::Action::SetLevel.into(),
+            action: Some(pb::log_request::Action::SetLevel.into()),
             level: args
                 .get(1)
                 .cloned()
@@ -940,7 +956,7 @@ fn log_command(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
                 .and_then(|value| value.parse::<u32>().ok())
                 .unwrap_or(100);
             LogRequest {
-                action: pb::log_request::Action::Tail.into(),
+                action: Some(pb::log_request::Action::Tail.into()),
                 limit,
                 ..Default::default()
             }
@@ -986,12 +1002,27 @@ fn shutdown(globals: &Globals, args: &[String]) -> Result<(), ToolError> {
 // Helpers
 // ---------------------------------------------------------------------------
 
-fn generation_flag(args: &[String]) -> u64 {
-    args.iter()
-        .position(|token| token == "--generation")
-        .and_then(|index| args.get(index + 1))
-        .and_then(|value| value.parse::<u64>().ok())
-        .unwrap_or(0)
+fn generation_flag(args: &[String]) -> Result<(Option<u64>, Vec<String>), ToolError> {
+    let mut positional = Vec::new();
+    let mut generation = None;
+    let mut iter = args.iter();
+    while let Some(token) = iter.next() {
+        if token == "--generation" {
+            if generation.is_some() {
+                return Err(ToolError::usage("duplicate --generation"));
+            }
+            generation = Some(
+                iter.next()
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| ToolError::usage("--generation requires a u64"))?,
+            );
+        } else if token.starts_with("--generation=") {
+            return Err(ToolError::usage("use --generation N"));
+        } else {
+            positional.push(token.clone());
+        }
+    }
+    Ok((generation, positional))
 }
 
 fn encode_hex(bytes: &[u8]) -> String {

@@ -3,12 +3,12 @@
 # and record stripped sizes against the budget (plan rev3 section 15.2).
 #
 # Tunables:
-#   TARGET_DIR         cargo target directory (default: target)
+#   CARGO_TARGET_DIR   cargo target directory (default: target)
 #   MAX_BINARY_BYTES   per-binary size ceiling (default: 2097152 = 2 MiB)
 set -eu
 cd "$(dirname "$0")/.."
 
-TARGET_DIR="${TARGET_DIR:-target}"
+TARGET_DIR="${CARGO_TARGET_DIR:-target}"
 TRIPLE="armv7-unknown-linux-musleabihf"
 MAX_BINARY_BYTES="${MAX_BINARY_BYTES:-2097152}"
 DIR="${TARGET_DIR}/${TRIPLE}/release"

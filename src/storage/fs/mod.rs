@@ -1,9 +1,4 @@
 //! Filesystem checks used at startup and by the write-admission guard.
-//!
-//! The only unsafe code in the storage layer is the two `statfs` calls in
-//! this file; both are reviewed and documented below.
-
-#![allow(unsafe_code)]
 
 use std::fs;
 use std::io;
@@ -14,16 +9,7 @@ use std::path::Path;
 /// # Errors
 /// Returns the underlying I/O error when `statfs` fails.
 pub fn filesystem_type(path: &Path) -> io::Result<String> {
-    let c_path = path_to_cstring(path)?;
-    // SAFETY: `c_path` is a valid NUL-terminated path; `stat` is writable
-    // storage for the kernel's result. The buffer is zeroed first so all
-    // padding is initialised.
-    let mut stat: libc::statfs = unsafe { core::mem::zeroed() };
-    // SAFETY: valid pointers, no aliasing, kernel writes only into `stat`.
-    let rc = unsafe { libc::statfs(c_path.as_ptr(), &raw mut stat) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let stat = crate::io::ring::statfs(path)?;
     #[allow(clippy::unnecessary_cast)]
     let magic = stat.f_type as u64;
     Ok(match magic {
@@ -58,14 +44,7 @@ pub fn check_expected(path: &Path, expected: &str) -> Result<String, String> {
 /// # Errors
 /// Returns the underlying I/O error when `statfs` fails.
 pub fn available_bytes(path: &Path) -> io::Result<u64> {
-    let c_path = path_to_cstring(path)?;
-    // SAFETY: as in `filesystem_type`.
-    let mut stat: libc::statfs = unsafe { core::mem::zeroed() };
-    // SAFETY: as in `filesystem_type`.
-    let rc = unsafe { libc::statfs(c_path.as_ptr(), &raw mut stat) };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
-    }
+    let stat = crate::io::ring::statfs(path)?;
     let block_size = u64::try_from(stat.f_bsize).unwrap_or(0);
     let available = stat.f_bavail;
     Ok(block_size.saturating_mul(available))
@@ -82,12 +61,6 @@ pub fn ubi_available_eraseblocks(device: &str) -> Option<u64> {
     fs::read_to_string(path)
         .ok()
         .and_then(|text| text.trim().parse().ok())
-}
-
-fn path_to_cstring(path: &Path) -> io::Result<std::ffi::CString> {
-    use std::os::unix::ffi::OsStrExt;
-    std::ffi::CString::new(path.as_os_str().as_bytes())
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "path contains a NUL byte"))
 }
 
 #[cfg(test)]

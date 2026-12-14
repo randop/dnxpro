@@ -213,13 +213,17 @@ def find_cycles(edges):
 def main(argv):
     args = [a for a in argv[1:] if not a.startswith("--")]
     flags = {a for a in argv[1:] if a.startswith("--")}
-    roots = [Path(a) for a in args] or [Path("src")]
+    roots = [Path(a) for a in args] or [Path(__file__).resolve().parents[1] / "src"]
     files = []
     for root in roots:
-        if root.is_file():
+        if not root.exists():
+            raise SystemExit(f"missing input: {root}")
+        if root.is_file() and root.suffix == ".rs":
             files.append(root)
         else:
             files.extend(sorted(root.rglob("*.rs")))
+    if not files:
+        raise SystemExit("no Rust source files selected")
     all_edges = {}
     all_self = []
     for f in files:
@@ -248,10 +252,12 @@ def main(argv):
             print(f"SELF-REACQUIRE: {name} in {f}:{fn} (non-reentrant lock acquired twice)")
         for cycle in cycles:
             print("CYCLE: " + " -> ".join(cycle))
-        if not cycles and not all_self:
+        if all_edges:
+            print(f"forbidden nested acquisitions: {len(all_edges)}")
+        elif not all_self:
             print(f"lock-order OK: {len(all_edges)} acquisition edges, no cycles "
                   f"({len(files)} files scanned)")
-    return 1 if cycles or all_self else 0
+    return 1 if all_edges or all_self else 0
 
 
 if __name__ == "__main__":

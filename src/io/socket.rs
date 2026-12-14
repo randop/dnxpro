@@ -37,8 +37,6 @@ pub(crate) fn bind_tcp(
     backlog: libc::c_int,
 ) -> io::Result<TcpListener> {
     let fd = open(addr, libc::SOCK_STREAM, v6only)?;
-    // Ports are reused across restarts while old connections drain.
-    set_option(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
     // SAFETY: `fd` is a live bound stream socket owned by this function.
     let rc = unsafe { libc::listen(fd.as_raw_fd(), backlog.max(1)) };
     if rc != 0 {
@@ -57,6 +55,9 @@ fn open(addr: SocketAddr, socket_type: libc::c_int, v6only: bool) -> io::Result<
     }
     // SAFETY: `raw` is a fresh, exclusively owned descriptor.
     let fd = unsafe { OwnedFd::from_raw_fd(raw) };
+    if socket_type == libc::SOCK_STREAM {
+        set_option(fd.as_raw_fd(), libc::SOL_SOCKET, libc::SO_REUSEADDR, 1)?;
+    }
     if domain == libc::AF_INET6 {
         let value = libc::c_int::from(v6only);
         set_option(fd.as_raw_fd(), libc::IPPROTO_IPV6, libc::IPV6_V6ONLY, value)?;

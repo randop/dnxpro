@@ -139,7 +139,7 @@ CONFIG_IPV6=y        # if IPv6 service is required
 
 Also verify at runtime that io_uring is not disabled by sysctl/policy (`kernel.io_uring_disabled` exists only on newer kernels) and that the dnxpro user may create a ring.
 
-Ring access in `src/io` uses the **`io-uring` crate** (pinned exactly in `Cargo.lock`, currently `=0.7.17`). It provides typed submission-entry builders for the Tier A opcodes (`RecvMsg`, `SendMsg`, `Accept`, `Connect`, `Timeout`, `LinkTimeout`, `AsyncCancel`, `Fsync`, `OpenAt`, `Statx`, `Fadvise`), setup options including `setup_attach_wq`, `Submitter` registration of files, buffers and eventfds, and `register::Probe`. **Its prebuilt bindings cover only 64-bit targets; 32-bit ARM is refused at compile time** ([docs.rs/io-uring](https://docs.rs/io-uring/latest/io_uring/)). The proven workaround on this target is `--cfg io_uring_skip_arch_check` in `.cargo/config.toml` for `armv7-unknown-linux-musleabihf`, used **only after** `scripts/check-io-uring-abi.sh` proves the crate's selected x86_64 kernel-ABI definitions are layout-identical on ARMv7: C `_Static_assert`s on sizes/alignments and non-padding field offsets/widths of the core structs (`io_uring_sqe`, `io_uring_cqe`, `io_uring_params`, ring offsets, `__kernel_timespec`, …), plus a bindgen comparison of ARM-generated bindings compiled with rustc. The check script carries a guard on the pinned crate version and must be re-run — and its guard updated — whenever the `io-uring` crate is bumped; never remove the check while the bypass is in use. (Vendoring generated ARMv7 bindings is retained only as a fallback if this gate ever fails.) The Coordinode engine's `io-uring-raw` backend (`IoUringRawFs`) is a separate ring (Ring B); whether it can share the crate and bindings is checked in Phase 1 (D-24). ARM32 compile and runtime behaviour of the crate and of the raw backend remains a **hard proof-of-concept gate** (Phase 1).
+Ring access in `src/io` uses the **`io-uring` crate** (pinned exactly in `Cargo.lock`, currently `=0.7.17`). It provides typed submission-entry builders for the Tier A opcodes (`RecvMsg`, `SendMsg`, `Accept`, `Connect`, `Timeout`, `LinkTimeout`, `AsyncCancel`, `Fsync`, `OpenAt`, `Statx`, `Fadvise`), setup options including `setup_attach_wq`, `Submitter` registration of files, buffers and eventfds, and `register::Probe`. **Its prebuilt bindings cover only 64-bit targets; 32-bit ARM is refused at compile time** ([docs.rs/io-uring](https://docs.rs/io-uring/latest/io_uring/)). The proven workaround on this target is `--cfg io_uring_skip_arch_check` in `scripts/arm-release.sh` for `armv7-unknown-linux-musleabihf`, used **only after** `scripts/check-io-uring-abi.sh` proves the crate's selected x86_64 kernel-ABI definitions are layout-identical on ARMv7: C `_Static_assert`s on sizes/alignments and non-padding field offsets/widths of the core structs (`io_uring_sqe`, `io_uring_cqe`, `io_uring_params`, ring offsets, `__kernel_timespec`, …), plus a bindgen comparison of ARM-generated bindings compiled with rustc. The check script carries a guard on the pinned crate version and must be re-run — and its guard updated — whenever the `io-uring` crate is bumped; never remove the check while the bypass is in use. (Vendoring generated ARMv7 bindings is retained only as a fallback if this gate ever fails.) The Coordinode engine's `io-uring-raw` backend (`IoUringRawFs`) is a separate ring (Ring B); whether it can share the crate and bindings is checked in Phase 1 (D-24). ARM32 compile and runtime behaviour of the crate and of the raw backend remains a **hard proof-of-concept gate** (Phase 1).
 
 ### 3.3 Definition of "io_uring all the way"
 
@@ -209,7 +209,7 @@ Phase 1–3 must map each row to a real engine/runtime setting or to an applicat
 | Schema / wire for internal data | Buffa + `.proto`, binary only | Storage values and control protocol |
 | DNS wire codec | **Own minimal codec** in `src/core/codec.rs` | Bounded, allocation-aware, fuzzed. `hickory-proto` is used only as a **dev-dependency oracle** in tests (it pulls async runtime code) |
 | HTTP server | **hyper 1.x** (`http1` + `server` features only) with `http`, `http-body-util`, `bytes`; own tiny router | Correct, widely used HTTP/1 implementation (parsing, keep-alive, size limits, `Date`); no HTTP framework. hyper's `tokio` dependency (`sync` feature only) is accepted; the tokio runtime, `hyper-util` and tokio I/O features are forbidden. Measured: about +176 KB on x86-64 (`opt-level = "s"`, LTO) for a minimal http1 server plus the io-uring crate; ARM32 size is measured in Phase 1 |
-| HTTP edge JSON | **`serde-json-core` 0.7** (https://github.com/rust-embedded-community/serde-json-core) behind feature `api-json`: typed-DTO deserialization (`from_slice_escaped`) and bounded-`Value` serialization (`to_slice`) in `src/api/json.rs` | See D-3; never used outside `dnxapi`. The crate is `no_std`/allocation-light (no dynamic `Value`, no `deserialize_any` — requests are typed DTOs), integers parse directly into the target integer types (no float detour, u64 precision preserved), MSRV 1.87 matches §4.2. The full `serde_json` crate is not used |
+| HTTP edge JSON | **`serde-json-core` 0.7** (https://github.com/rust-embedded-community/serde-json-core) behind feature `api-json`: typed-DTO deserialization (`from_slice_escaped`) and bounded-`Value` serialization (`to_slice`) in `src/api/json.rs` | See D-3; never used outside `dnxapi`. The crate is `no_std`/allocation-light (no dynamic `Value`, no `deserialize_any` — requests are typed DTOs), integers parse directly into the target integer types (no float detour, u64 precision preserved), project MSRV 1.99 (§4.2). The full `serde_json` crate is not used |
 | Config format | TOML, parsed once at startup/reload | No JSON config |
 | Key encoding | Custom Rust binary codec | Lexicographic order for DNS suffix scans |
 | Durability | Flush-on-commit (no WAL) | Atomic batch to memtable, then synchronous durable flush before acknowledgment; the engine manifest is the only bookkeeping. Requires the Phase 1/5 crash-atomicity verification gate |
@@ -283,10 +283,7 @@ strip = true
 ```toml
 [target.armv7-unknown-linux-musleabihf]
 linker = "armv7l-linux-musleabihf-gcc"
-rustflags = ["-C", "target-feature=+crt-static", "--cfg", "io_uring_skip_arch_check"]
-
-[alias]
-arm-release = "build --release --target armv7-unknown-linux-musleabihf"
+rustflags = ["-C", "target-feature=+crt-static"]
 ```
 
 The arch-check bypass is conditional: `scripts/arm-release.sh` runs `scripts/check-io-uring-abi.sh` first and refuses to build if the ABI equivalence check fails for the pinned `io-uring` version (§3.2).
@@ -361,7 +358,7 @@ Forbidden: any tokio runtime or other async runtime (`async-std`, `smol`, `mio`)
 
 T0 ↔ T1 communicate through two bounded queues (requests, completions). T1 signals T0 by writing an `eventfd` that T0 has armed with an io_uring `READ`. T0 never waits on T1 synchronously. If the pinned engine's `Fs` trait turns out to be fully synchronous (verify in Phase 1), "io_uring all the way" still holds because the synchronous calls simply submit-and-wait on Ring B inside T1, and T0 stays non-blocking.
 
-**Shipped implementation (rev. 7):** T1 is `src/storage/worker.rs`. It owns the engine (`Engine` in `src/storage/store.rs`) for its whole lifetime, opens the tree on its own thread, and **reports startup completion over a channel**; daemon startup waits for that report before arming the network reactors, so no query is served against a half-opened store. Mutations arrive as jobs on a bounded queue (depth 32; full → `RESOURCE_EXHAUSTED` instead of unbounded blocking) and execute serially on T1; the worker publishes the new dataset into the shared snapshot slot *before* replying, so control-plane callers (never the reactor or query workers) are the only threads that wait on storage, and readers serve the last published `Arc<Dataset>` with no queue hop. Channel completion replaces the sketched eventfd wake-up; the isolation property is the same. Dropping the last store handle disconnects the queue, the worker closes the tree, and the handle's `Drop` joins it.
+**Shipped implementation (rev. 7):** T1 is `src/storage/worker.rs`. It owns the engine (`Engine` in `src/storage/store.rs`) for its whole lifetime, opens the tree on its own thread, and **reports startup completion over a channel**; daemon startup waits for that report before arming the network reactors, so no query is served against a half-opened store. Mutations arrive as jobs on a bounded queue (depth 32; full → `RESOURCE_EXHAUSTED` instead of unbounded blocking) and execute serially on T1; the worker publishes the new dataset into the shared snapshot slot *before* replying, so control-plane callers (never the reactor or query workers) are the only threads that wait on storage, and readers serve the last published `Arc<Dataset>` with no queue hop. Channel completion replaces the sketched eventfd wake-up; the isolation property is the same. Dropping the last store handle disconnects the queue, the worker closes the tree, and only explicit `Store::shutdown` joins it.
 
 On a single core, three threads are time-sliced, not parallel. Correctness must not depend on concurrency; the split exists to keep DNS packet handling responsive while the LSM does blocking-style work.
 
@@ -528,7 +525,7 @@ dnxpro/
 ├── fuzz/                       # cargo-fuzz targets: wire codec, zone reader, control frame, api router, json (HTTP parsing is hyper's)
 ├── tools/
 │   └── dataset_generator/      # bigger-than-RAM record/rule/blocklist generator
-├── .cargo/config.toml          # ARMv7 musl linker + --cfg io_uring_skip_arch_check (ABI-check gated, §3.2)
+├── .cargo/config.toml          # ARMv7 musl linker; bypass supplied only by gated script (§3.2)
 ├── scripts/
 │   ├── bootstrap-arm-musl.sh     # pinned musl.cc ARMv7 toolchain (§15.2)
 │   ├── arm-release.sh            # ABI check, then cargo build for the ARM target
@@ -570,7 +567,7 @@ The five mandated source directories (`src/io`, `src/storage`, `src/core`, `src/
 - Submissions are batched: operations are queued in the SQ and flushed with one `io_uring_enter` per loop iteration, which also waits for at least one completion.
 - Every operation carries a 64-bit `user_data` that encodes `(kind:8 | generation:24 | slot:32)`. The generation counter prevents a late completion from being delivered to a recycled slot.
 - **Buffer ownership rule:** a buffer submitted to the kernel is owned by the ring until its completion (CQE) is reaped, *including after cancellation*. Buffers are never freed, moved or reused on cancel; they return to the pool only on the CQE. This is the central memory-safety invariant of the layer and is covered by tests (cancel storms, shutdown with ops in flight) and Miri-style review of every `unsafe` block.
-- `unsafe` is confined to `ring.rs` (the single place SQEs are pushed, with their buffer and lifetime guarantees) and `buf.rs` (arena allocation and registration). The `io-uring` crate's internals are third-party code; no raw `io_uring_*` syscall appears anywhere in dnxpro. Every `unsafe` block carries a safety comment and is listed in `docs/io-uring.md`.
+- `unsafe` is confined to `src/io` modules `ring.rs` (OS queries and ring helpers), `buf.rs` (arenas), `udp.rs` (SQEs and buffers), `socket.rs` (socket setup) and `peer.rs` (credentials). The `io-uring` crate's internals are third-party code; no raw `io_uring_*` syscall appears anywhere in dnxpro. Every `unsafe` block carries a safety comment and is listed in `docs/io-uring.md`.
 - CQ overflow handling: if `IORING_FEAT_NODROP` is present, drain and continue; otherwise size the CQ at 2× SQ, and treat an overflow counter increase as a fatal diagnostic in tests.
 - Timeouts: `TIMEOUT` for timers, `LINK_TIMEOUT` for per-op deadlines (upstream queries, connection idle, control-socket idle). A hashed timer wheel on top of a single re-armed `TIMEOUT` is used when more than ~64 timers are live.
 
@@ -1158,7 +1155,7 @@ Exit codes: 0 success, 1 usage, 2 server-reported error (code printed), 3 connec
 - **Limits:** 16 concurrent connections (the accept path stops posting `ACCEPT` at the cap), 30 s idle timeout.
 - **Router, auth and handlers** stay in `src/api`: a tiny path-template router, no HTTP framework. Handlers are `async fn`s that await control-protocol futures on the same executor and must be cancel-safe (kernel-owned buffers live in the slab, never on a future's stack).
 - **What hyper replaces:** our own HTTP parsing, keep-alive handling, `Date`/`HEAD`/`Expect: 100-continue` behavior and the HTTP-parser fuzz target; HTTP parsing is fuzzed upstream, and our fuzz targets cover the router and the JSON codec.
-- Binds by default to `127.0.0.1:8080`; any non-loopback bind requires an explicit config flag and a configured token.
+- Binds by default to `127.0.0.1:8080`; remote deployments require an authenticated encrypted tunnel terminating on loopback.
 
 ### 12.3 Authentication and authorization
 
@@ -1222,7 +1219,6 @@ bogus_priv = true
 
 [acl]
 allow = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "::1/128"]
-per_client_qps = 50
 
 [forward]
 mode = "failover"                 # failover | strict-order | all-servers
@@ -1407,7 +1403,7 @@ The target is **`armv7-unknown-linux-musleabihf`**, statically linked (musl), se
 
 - Toolchain: the pinned musl.cc ARMv7-A cross GCC (11.2.1 archive, SHA-256 verified in `scripts/bootstrap-arm-musl.sh`, installed under `~/opt/armv7l-linux-musleabihf-cross`); `.cargo/config.toml` sets it as the linker with `-C target-feature=+crt-static` (§4.2). No Buildroot-libc ABI matching is needed: the binaries carry no `INTERP` and no `NEEDED` entries.
 - Build entry point: `scripts/arm-release.sh` (runs the io_uring ABI check, §3.2, then `cargo build --release --target armv7-unknown-linux-musleabihf`). No C/C++ database library and no target-side `liburing`. Protobuf codegen runs on the host; commit generated sources or pin the generator for reproducibility.
-- Verification: `scripts/check-static-arm.sh` requires ELF32 ARM with no dynamic interpreter and no shared-library dependencies for every release binary, and records stripped sizes per release (reference class ≈1.1 MiB per binary). CI fails on a configurable growth threshold over the §3.4 budget. ARM test binaries also cross-compile (`cargo test --no-run --target armv7-unknown-linux-musleabihf`); running them needs an emulator or the board — host tests remain the CI default.
+- Verification: `scripts/check-static-arm.sh` requires ELF32 ARM with no dynamic interpreter and no shared-library dependencies for every release binary, and records stripped sizes per release (reference class ≈1.1 MiB per binary). CI fails on a configurable growth threshold over the §3.4 budget. ARM test binaries also cross-compile (`scripts/arm-release.sh test --no-run --target armv7-unknown-linux-musleabihf`); running them needs an emulator or the board — host tests remain the CI default.
 - Open item carried into Phase 1: the Coordinode `io-uring-raw` backend must cross-compile and run under this musl target (its raw ring layer gets the same ABI scrutiny as §3.2 if it touches kernel structs). If it cannot, that is a Phase 1 blocker to resolve by patching the backend — never by switching libc or adding a fallback filesystem.
 
 ### 15.3 Services and privilege
@@ -1620,7 +1616,7 @@ P0 ──────────────────> P9 (parallel, spare b
 | ARM32 raw backend does not compile/run | Blocks selected I/O architecture | Phase 1 gate; patch and upstream before proceeding |
 | The `io-uring` crate has no prebuilt ARMv7 bindings (prebuilt: 64-bit targets only) | Compile error, or silent ABI drift after a crate bump | `--cfg io_uring_skip_arch_check` only while `scripts/check-io-uring-abi.sh` passes for the pinned version (C asserts + bindgen comparison; version guard in the script); Phase 1 gate on the board; fallback: vendored bindings or own raw layer (D-1) |
 | hyper needs an executor and an async I/O adapter in a runtime-free design; futures can be dropped with kernel operations in flight | Use-after-free or leaked slots | Buffers owned by the slab, never by futures; `ASYNC_CANCEL` on drop; slot freed only on CQE; cancel-storm tests; hyper confined to `dnxapi` |
-| hyper pulls the `tokio` crate (`sync` feature) and needs a recent rustc | Larger dependency tree, possible MSRV pressure | Accept `tokio` with only `sync`; CI feature check forbids runtime features; `cargo deny`; MSRV starts at 1.87 (§4.2) and is raised only if the Phase 1 hyper probe proves it necessary |
+| hyper pulls the `tokio` crate (`sync` feature) and needs a recent rustc | Larger dependency tree, possible MSRV pressure | Accept `tokio` with only `sync`; CI feature check forbids runtime features; `cargo deny`; MSRV is 1.99 (§4.2, pinned LSM requirement) |
 | `dnxapi` binary size and RSS grow (hyper http1 plus the ring crate: about +176 KB measured on x86-64) | Image size and the 8 MiB RSS target | Measure on ARM32 in Phase 1; `opt-level = "z"`, LTO; `dnxapi` stays optional in the image |
 | Engine `Fs` is synchronous or has its own constraints | Blocks reactor if misused | Dedicated storage thread (§5.2); T0 never touches the engine |
 | Engine file create/delete/rename not available as ring ops on Tier A | Violates "all the way" for the SST lifecycle | D-2: verify `IoUringRawFs` behavior in Phase 1; otherwise a minimal allowlisted exception confined to `storage/engine.rs` |
@@ -1684,7 +1680,7 @@ P0 ──────────────────> P9 (parallel, spare b
 ## 23. Engineering conventions
 
 - **Commits:** Conventional Commits 1.0.0 (`feat`, `fix`, `docs`, `style`, `refactor`, `perf`, `test`, `build`, `ci`, `chore`, `revert`); scope by directory: `io`, `core`, `tool`, `api`, `proto`, `build`, `docs`. Breaking changes marked with `!`/`BREAKING CHANGE:`; unrelated changes go in separate commits.
-- **Lints:** the BeautifulRust `[lints]` block in `Cargo.toml` plus `clippy.toml` (`max-fn-params-bools = 0`), with project additions `indexing_slicing` and `arithmetic_side_effects` in codec/key/io code; `#![forbid(unsafe_code)]` (including all of `src/storage`) everywhere except `src/io/{ring,buf}.rs`; `cargo clippy --all-targets --all-features -- -D warnings`; `rustfmt` check; `cargo doc --no-deps`; suppressions only via `#[expect(.., reason)]`. No `#![deny(warnings)]` in source.
+- **Lints:** the BeautifulRust `[lints]` block in `Cargo.toml` plus `clippy.toml` (`max-fn-params-bools = 0`), with project additions `indexing_slicing` and `arithmetic_side_effects` in codec/key/io code; `#![forbid(unsafe_code)]` (including all of `src/storage`) everywhere except `src/io/{ring,buf,socket,udp,peer}.rs`; `cargo clippy --all-targets --all-features -- -D warnings`; `rustfmt` check; `cargo doc --no-deps`; suppressions only via `#[expect(.., reason)]`. No `#![deny(warnings)]` in source.
 - **Agent skills:** coding agents load `rust-best-practices` when writing Rust and `rust-review` when reviewing; `AGENTS.md` lists where dnxpro intentionally overrides the skill (single-package layering, no `anyhow`/`tracing`/async/allocator crates).
 - **Docs-as-gates:** each phase's exit criteria are checked in a `docs/phase-N-report.md` with measurements from the target board, not from the host.
 - **Decision records:** every D-n decision is recorded in `docs/decisions/` with context, options, outcome.

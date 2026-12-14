@@ -12,8 +12,8 @@ length:u32 BE (<payload>) | payload: Request/Response protobuf
 ```
 
 Request frames are capped at 64 KiB and response frames at 256 KiB; lengths
-are checked before allocation. One request yields one response per
-connection. `protocol_version` must be 1; anything else returns
+are checked before allocation. The server keeps the connection open and sends one response per request.
+`dnxtool` and `dnxapi` open a fresh connection for each call. `protocol_version` must be 1; anything else returns
 `UNSUPPORTED_VERSION` (REST: 426). Every response echoes `request_id` and
 carries a `Status { code, message }`.
 
@@ -54,7 +54,7 @@ calling, so both layers must agree (defense in depth).
 | `Rule` | reserved: always `UNIMPLEMENTED` in v1 (decision D-21) |
 | `Upstream` | list/health of configured upstreams and forward mode |
 | `Config` | show effective TOML / reload / check supplied TOML |
-| `Storage` | status/flush/compact/verify/export/import |
+| `Storage` | status/flush/compact/verify/export/import (optional `expected_generation` on import) |
 | `Log` | set level / tail the bounded RAM log ring |
 | `Shutdown` | orderly stop (admin; optional force flag) |
 
@@ -71,3 +71,8 @@ exposes as the `ETag: "gen-N"` header (`If-Match` on writes,
   `--output pb-text` prints the raw protobuf response.
 - `dnxapi`: translates each REST endpoint in `docs/openapi.yaml` to exactly
   one control request and maps status codes to RFC 9457 problems.
+
+Record, zone and log requests require an explicit action, including zero-valued
+PUT, ADD and SET_LEVEL. Regenerate clients that previously omitted these values.
+Omit `expected_generation` for unconditional writes; zero checks generation zero.
+Changes to control group IDs and admin index limits require a restart.

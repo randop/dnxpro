@@ -340,7 +340,7 @@ fn router_query() -> dnxpro::core::codec::Message {
 }
 
 #[test]
-fn pipeline_reload_during_resolution_completes() {
+fn pipeline_rebuild_during_resolution_completes() {
     use dnxpro::core::config::Config;
     use dnxpro::core::pipeline::Pipeline;
     use dnxpro::storage::model::Dataset;
@@ -386,11 +386,14 @@ addr = ["192.168.1.1"]
     );
     let dataset = Arc::new(dataset);
 
+    let gate = Arc::new(std::sync::atomic::AtomicUsize::new(3));
     let (done_tx, done_rx) = mpsc::channel();
     for _ in 0..2 {
         let pipeline = Arc::clone(&pipeline);
         let done_tx = done_tx.clone();
+        let gate = gate.clone();
         std::thread::spawn(move || {
+            rendezvous(&gate);
             let query = router_query();
             for _ in 0..50 {
                 let resolution =
@@ -405,6 +408,7 @@ addr = ["192.168.1.1"]
     let reloader_dataset = Arc::clone(&dataset);
     let (reload_tx, reload_rx) = mpsc::channel();
     std::thread::spawn(move || {
+        rendezvous(&gate);
         for _ in 0..20 {
             reloader_pipeline
                 .rebuild_index(&reloader_dataset)
@@ -413,7 +417,7 @@ addr = ["192.168.1.1"]
         let _ = reload_tx.send(());
     });
 
-    watchdog(&reload_rx, "pipeline reload loop");
+    watchdog(&reload_rx, "pipeline rebuild loop");
     // Both resolver threads report on the same channel; collect both.
     for _ in 0..2 {
         watchdog(&done_rx, "pipeline resolver threads");
@@ -440,10 +444,13 @@ fn store_concurrent_commits_and_reads_complete() {
     );
 
     let (done_tx, done_rx) = mpsc::channel();
+    let gate = Arc::new(std::sync::atomic::AtomicUsize::new(5));
     for thread_index in 0..3u32 {
         let store = Arc::clone(&store);
         let done_tx = done_tx.clone();
+        let gate = gate.clone();
         std::thread::spawn(move || {
+            rendezvous(&gate);
             for i in 0..10 {
                 store
                     .put_record(
@@ -465,7 +472,9 @@ fn store_concurrent_commits_and_reads_complete() {
     for _ in 0..2 {
         let store = Arc::clone(&store);
         let done_tx = done_tx.clone();
+        let gate = gate.clone();
         std::thread::spawn(move || {
+            rendezvous(&gate);
             for _ in 0..20 {
                 let _snapshot = store.dataset();
                 let _ = store.get_record("w0-0.example.lan", codec::rtype::A, codec::CLASS_IN);
@@ -484,4 +493,14 @@ fn store_concurrent_commits_and_reads_complete() {
     assert!(message.contains("verified ok"), "verify message: {message}");
     assert_eq!(store.generation(), 30);
     assert_eq!(store.dataset().record_count(), 30);
+}
+
+fn rendezvous(gate: &std::sync::atomic::AtomicUsize) {
+    use std::sync::atomic::Ordering;
+    gate.fetch_sub(1, Ordering::SeqCst);
+    let start = std::time::Instant::now();
+    while gate.load(Ordering::SeqCst) > 0 {
+        assert!(start.elapsed() < Duration::from_secs(3), "start timeout");
+        std::thread::yield_now();
+    }
 }

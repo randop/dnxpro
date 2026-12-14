@@ -47,7 +47,8 @@ fn answer_with_compressed_names_round_trips() {
     });
     let bytes = codec::serialize(&message, 1232).expect("serialize");
     // Owner name should be compressed against the question (pointer byte).
-    assert!(bytes.windows(2).any(|w| w[0] & 0xC0 == 0xC0));
+    let owner = 16 + message.questions[0].name.wire_len();
+    assert_eq!(&bytes[owner..owner + 2], &[0xc0, 12]);
     let parsed = codec::parse(&bytes).expect("parse");
     assert_eq!(parsed.answers.len(), 1);
     assert_eq!(parsed.answers[0].name.to_ascii(), "www.example.lan");

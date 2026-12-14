@@ -253,7 +253,7 @@ async fn query_put_get_and_etag_flow() {
         put_body.len(),
         put_body
     );
-    let put = http(fixture.api_addr, put_request).await;
+    let put = http(fixture.api_addr, put_request.clone()).await;
     assert_eq!(put.status, 200, "body: {}", put.body);
     assert!(put.headers.contains("etag:"), "headers: {}", put.headers);
     assert!(put.headers.contains("gen-"), "headers: {}", put.headers);
@@ -274,6 +274,26 @@ async fn query_put_get_and_etag_flow() {
         get_reply.body
     );
 
+    let tag = put
+        .headers
+        .lines()
+        .find_map(|h| h.strip_prefix("etag:"))
+        .expect("etag")
+        .trim();
+    let get_record = get(
+        "/api/v1/records/www.example.lan/A",
+        Some(&fixture.read_token),
+    );
+    let conditional = get_record.replace("Host:", &format!("If-None-Match: {tag}\r\nHost:"));
+    assert_eq!(http(fixture.api_addr, conditional).await.status, 304);
+    let update = put_request.replace("192.0.2.9", "192.0.2.8");
+    assert_eq!(http(fixture.api_addr, update).await.status, 200);
+    let stale = put_request.replace("Host:", &format!("If-Match: {tag}\r\nHost:"));
+    assert_eq!(http(fixture.api_addr, stale).await.status, 412);
+    assert!(http(fixture.api_addr, get_record)
+        .await
+        .body
+        .contains("192.0.2.8"));
     // A read token must not mutate.
     let forbidden_body = "{\"ttl\":60,\"rdata\":[\"192.0.2.10\"]}";
     let forbidden_request = format!(

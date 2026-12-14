@@ -63,8 +63,7 @@ pub struct ControlContext {
     pub shutdown: Arc<AtomicBool>,
     /// Set when a reload succeeded so the main loop can log it.
     pub reloaded: Arc<AtomicBool>,
-    /// Current log level (RAM only).
-    pub log_level: Mutex<String>,
+
     /// Recent log lines (bounded RAM).
     pub log_lines: Mutex<VecDeque<String>>,
     /// Admin GIDs from configuration.
@@ -85,6 +84,8 @@ impl ControlContext {
         reloaded: Arc<AtomicBool>,
     ) -> Self {
         let config = pipeline.config();
+        let target = pipeline.clone();
+        store.prepare_index(move |data| target.prepare(data));
         Self {
             pipeline,
             store,
@@ -93,7 +94,7 @@ impl ControlContext {
             started: Instant::now(),
             shutdown,
             reloaded,
-            log_level: Mutex::new(config.log.level.clone()),
+
             log_lines: Mutex::new(VecDeque::with_capacity(256)),
             admin_gids: config.control.admin_gids.clone(),
             read_gids: config.control.read_gids.clone(),
@@ -127,6 +128,20 @@ impl ControlContext {
 // Server
 // ---------------------------------------------------------------------------
 
+struct Endpoint {
+    path: PathBuf,
+    _owner: std::fs::File,
+    identity: (u64, u64),
+}
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        use std::os::unix::fs::MetadataExt;
+        if std::fs::symlink_metadata(&self.path).is_ok_and(|m| (m.dev(), m.ino()) == self.identity)
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
 /// A running control socket.
 pub struct ControlServer {
     path: PathBuf,
@@ -156,10 +171,32 @@ impl ControlServer {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        // A stale socket from an unclean exit is removed deliberately; the
-        // daemon is the only writer of this path.
-        let _ = std::fs::remove_file(&path);
+        use std::os::unix::fs::{FileTypeExt, MetadataExt};
+        let owner = crate::io::staging::lock_file(&path)?;
+        owner.try_lock()?;
+        if let Ok(m) = std::fs::symlink_metadata(&path) {
+            if !m.file_type().is_socket() {
+                return Err(io::Error::other("control path is not a socket"));
+            }
+            match UnixStream::connect(&path) {
+                Err(e) if e.kind() == io::ErrorKind::ConnectionRefused => {
+                    std::fs::remove_file(&path)?
+                }
+                _ => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::AddrInUse,
+                        "control socket in use",
+                    ))
+                }
+            }
+        }
         let listener = UnixListener::bind(&path)?;
+        let m = std::fs::symlink_metadata(&path)?;
+        let endpoint = Endpoint {
+            path: path.clone(),
+            _owner: owner,
+            identity: (m.dev(), m.ino()),
+        };
         listener.set_nonblocking(true)?;
         // 0660: owner and group can connect; the directory restricts others.
         {
@@ -176,6 +213,7 @@ impl ControlServer {
             std::thread::Builder::new()
                 .name("dnxpro-control".to_owned())
                 .spawn(move || {
+                    let _endpoint = endpoint;
                     serve(
                         listener,
                         context,
@@ -211,7 +249,6 @@ impl ControlServer {
             }
             std::thread::sleep(Duration::from_millis(10));
         }
-        let _ = std::fs::remove_file(&self.path);
         result
     }
 }
@@ -236,14 +273,20 @@ fn serve(
                 let context = Arc::clone(&context);
                 let connections = Arc::clone(&connections);
                 let stopped = Arc::clone(&stopped);
-                std::thread::Builder::new()
+                let reserved = Arc::clone(&connections);
+                if let Err(err) = std::thread::Builder::new()
                     .name("dnxpro-control-conn".to_owned())
                     .spawn(move || {
                         if let Err(error) = serve_connection(&stream, &context, &stopped) {
                             log::debug!("control connection ended: {error}");
                         }
-                        connections.fetch_sub(1, Ordering::SeqCst);
-                    })?;
+                        reserved.fetch_sub(1, Ordering::SeqCst);
+                    })
+                {
+                    connections.fetch_sub(1, Ordering::SeqCst);
+                    log::warn!("control spawn: {err}");
+                    std::thread::sleep(Duration::from_millis(25));
+                }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(25));
@@ -299,8 +342,12 @@ fn serve_connection(
         let response = handle(request, role, context);
         let bytes = response.encode_to_vec();
         if bytes.len() > MAX_RESPONSE_FRAME {
-            let response =
-                error_response(0, 0, StatusCode::RESOURCE_EXHAUSTED, "response too large");
+            let response = error_response(
+                response.protocol_version,
+                response.request_id,
+                StatusCode::RESOURCE_EXHAUSTED,
+                "response too large",
+            );
             write_frame(&mut writer, &response.encode_to_vec(), MAX_RESPONSE_FRAME)?;
         } else {
             write_frame(&mut writer, &bytes, MAX_RESPONSE_FRAME)?;
@@ -398,6 +445,7 @@ fn error_response(
 
 fn store_error(error: StoreError) -> (StatusCode, String) {
     match error {
+        StoreError::Key(e) => (StatusCode::INVALID_ARGUMENT, e.to_string()),
         StoreError::InvalidArgument(message) => (StatusCode::INVALID_ARGUMENT, message),
         StoreError::NotFound(message) => (StatusCode::NOT_FOUND, message),
         StoreError::GenerationMismatch { expected, actual } => (
@@ -757,7 +805,7 @@ fn record_handler(
     role: Role,
     context: &ControlContext,
 ) -> Response {
-    let Some(action) = request.action.as_known() else {
+    let Some(action) = request.action.and_then(|a| a.as_known()) else {
         return error_response(
             PROTOCOL_VERSION,
             request_id,
@@ -776,11 +824,8 @@ fn record_handler(
             "record mutation requires the admin role",
         );
     }
-    let expected = if request.expected_generation == 0 {
-        None
-    } else {
-        Some(request.expected_generation)
-    };
+    let expected = request.expected_generation;
+    let snapshot = context.store.dataset();
     match action {
         control::record_request::Action::Put => {
             let Some(record) = request.record.as_option() else {
@@ -809,14 +854,6 @@ fn record_handler(
                     return error_response(PROTOCOL_VERSION, request_id, code, &message);
                 }
             };
-            if let Err(error) = context.pipeline.rebuild_index(&stored) {
-                return error_response(
-                    PROTOCOL_VERSION,
-                    request_id,
-                    StatusCode::RESOURCE_EXHAUSTED,
-                    &error,
-                );
-            }
             context.metrics.commits();
             ok(
                 request_id,
@@ -838,6 +875,14 @@ fn record_handler(
                 );
             };
             let class = if record.class == 0 { 1 } else { record.class };
+            let Ok(class) = u16::try_from(class) else {
+                return error_response(
+                    PROTOCOL_VERSION,
+                    request_id,
+                    StatusCode::INVALID_ARGUMENT,
+                    "class exceeds 65535",
+                );
+            };
             let rtype = match u16::try_from(record.rtype) {
                 Ok(value) => value,
                 Err(_) => {
@@ -849,15 +894,15 @@ fn record_handler(
                     );
                 }
             };
-            match context
-                .store
-                .get_record(&record.name, rtype, u16::try_from(class).unwrap_or(1))
+            match snapshot
+                .get(&record.name, rtype, class)
+                .map_err(StoreError::Key)
             {
                 Ok(Some(rrset)) => ok(
                     request_id,
                     response::Body::Record(Box::new(RecordResponse {
-                        records: local::rrset_to_proto(&rrset),
-                        generation: context.store.generation(),
+                        records: local::rrset_to_proto(rrset),
+                        generation: snapshot.generation,
                         ..Default::default()
                     })),
                 ),
@@ -883,6 +928,14 @@ fn record_handler(
                 );
             };
             let class = if record.class == 0 { 1 } else { record.class };
+            let Ok(class) = u16::try_from(class) else {
+                return error_response(
+                    PROTOCOL_VERSION,
+                    request_id,
+                    StatusCode::INVALID_ARGUMENT,
+                    "class exceeds 65535",
+                );
+            };
             let rtype = match u16::try_from(record.rtype) {
                 Ok(value) => value,
                 Err(_) => {
@@ -894,21 +947,11 @@ fn record_handler(
                     );
                 }
             };
-            match context.store.delete_record(
-                &record.name,
-                rtype,
-                u16::try_from(class).unwrap_or(1),
-                expected,
-            ) {
+            match context
+                .store
+                .delete_record(&record.name, rtype, class, expected)
+            {
                 Ok(dataset) => {
-                    if let Err(error) = context.pipeline.rebuild_index(&dataset) {
-                        return error_response(
-                            PROTOCOL_VERSION,
-                            request_id,
-                            StatusCode::RESOURCE_EXHAUSTED,
-                            &error,
-                        );
-                    }
                     context.metrics.commits();
                     ok(
                         request_id,
@@ -930,7 +973,8 @@ fn record_handler(
             } else {
                 request.limit.min(1000)
             };
-            match context.store.list_records(
+            match Store::records_from(
+                &snapshot,
                 if request.zone.trim().is_empty() {
                     None
                 } else {
@@ -943,15 +987,52 @@ fn record_handler(
                 },
                 limit as usize,
             ) {
-                Ok((records, next)) => ok(
-                    request_id,
-                    response::Body::Record(Box::new(RecordResponse {
-                        records: records.iter().flat_map(local::rrset_to_proto).collect(),
+                Ok((records, next)) => {
+                    // Both envelopes include the cursor (hex in JSON), generation and framing.
+                    let mut wire = 1024;
+                    let mut json = 1024;
+                    let mut page = RecordResponse {
+                        generation: snapshot.generation,
                         next_cursor: next.unwrap_or_default(),
-                        generation: context.store.generation(),
                         ..Default::default()
-                    })),
-                ),
+                    };
+                    let mut last = None;
+                    for rr in records {
+                        let chunk = local::rrset_to_proto(&rr);
+                        for record in &chunk {
+                            wire += record.encode_to_vec().len() + 6;
+                            // Upper bound for record_value's field names, decimal fields, type mnemonic,
+                            // separators and quotes. Count escaped RDATA in encoded bytes.
+                            json += 128
+                                + record.name.len()
+                                + record
+                                    .rdata
+                                    .iter()
+                                    .flat_map(|s| s.bytes())
+                                    .map(|b| match b {
+                                        b'"' | b'\\' => 2,
+                                        0..=31 => 6,
+                                        _ => 1,
+                                    })
+                                    .sum::<usize>();
+                        }
+                        if wire > MAX_RESPONSE_FRAME || json > MAX_RESPONSE_FRAME {
+                            let Some(cursor) = last else {
+                                return error_response(
+                                    PROTOCOL_VERSION,
+                                    request_id,
+                                    StatusCode::RESOURCE_EXHAUSTED,
+                                    "single RRset exceeds page budget",
+                                );
+                            };
+                            page.next_cursor = cursor;
+                            break;
+                        }
+                        last = local::admin_key(&rr.name, rr.rtype, rr.class).ok();
+                        page.records.extend(chunk);
+                    }
+                    ok(request_id, response::Body::Record(Box::new(page)))
+                }
                 Err(error) => {
                     let (code, message) = store_error(error);
                     error_response(PROTOCOL_VERSION, request_id, code, &message)
@@ -1000,7 +1081,7 @@ fn zone_handler(
     role: Role,
     context: &ControlContext,
 ) -> Response {
-    let Some(action) = request.action.as_known() else {
+    let Some(action) = request.action.and_then(|a| a.as_known()) else {
         return error_response(
             PROTOCOL_VERSION,
             request_id,
@@ -1019,11 +1100,8 @@ fn zone_handler(
             "zone mutation requires the admin role",
         );
     }
-    let expected = if request.expected_generation == 0 {
-        None
-    } else {
-        Some(request.expected_generation)
-    };
+    let expected = request.expected_generation;
+    let snapshot = context.store.dataset();
     match action {
         control::zone_request::Action::Add => {
             let Some(zone) = request.zone.as_option() else {
@@ -1069,14 +1147,6 @@ fn zone_handler(
             };
             match context.store.add_zone(stored.clone(), expected) {
                 Ok(dataset) => {
-                    if let Err(error) = context.pipeline.rebuild_index(&dataset) {
-                        return error_response(
-                            PROTOCOL_VERSION,
-                            request_id,
-                            StatusCode::RESOURCE_EXHAUSTED,
-                            &error,
-                        );
-                    }
                     context.metrics.commits();
                     ok(
                         request_id,
@@ -1108,17 +1178,25 @@ fn zone_handler(
                 );
             };
             let class = if zone.class == 0 { 1 } else { zone.class };
-            match context
-                .store
-                .get_zone(&zone.apex, u16::try_from(class).unwrap_or(1))
+            let Ok(class) = u16::try_from(class) else {
+                return error_response(
+                    PROTOCOL_VERSION,
+                    request_id,
+                    StatusCode::INVALID_ARGUMENT,
+                    "class exceeds 65535",
+                );
+            };
+            match snapshot
+                .get_zone(&zone.apex, class)
+                .map_err(StoreError::Key)
             {
                 Ok(Some(found)) => {
-                    let count = count_records(&context.store, &found.apex, found.class);
+                    let count = count_records(&snapshot, &found.apex, found.class);
                     ok(
                         request_id,
                         response::Body::Zone(Box::new(ZoneResponse {
-                            zones: vec![stored_zone_to_proto(&found, count)],
-                            generation: context.store.generation(),
+                            zones: vec![stored_zone_to_proto(found, count)],
+                            generation: snapshot.generation,
                             ..Default::default()
                         })),
                     )
@@ -1145,19 +1223,16 @@ fn zone_handler(
                 );
             };
             let class = if zone.class == 0 { 1 } else { zone.class };
-            match context
-                .store
-                .delete_zone(&zone.apex, u16::try_from(class).unwrap_or(1), expected)
-            {
+            let Ok(class) = u16::try_from(class) else {
+                return error_response(
+                    PROTOCOL_VERSION,
+                    request_id,
+                    StatusCode::INVALID_ARGUMENT,
+                    "class exceeds 65535",
+                );
+            };
+            match context.store.delete_zone(&zone.apex, class, expected) {
                 Ok(dataset) => {
-                    if let Err(error) = context.pipeline.rebuild_index(&dataset) {
-                        return error_response(
-                            PROTOCOL_VERSION,
-                            request_id,
-                            StatusCode::RESOURCE_EXHAUSTED,
-                            &error,
-                        );
-                    }
                     context.metrics.commits();
                     ok(
                         request_id,
@@ -1179,7 +1254,11 @@ fn zone_handler(
             } else {
                 request.limit.min(1000)
             };
-            match context.store.list_zones(limit as usize) {
+            match Store::zones_from(
+                &snapshot,
+                (!request.cursor.is_empty()).then_some(request.cursor.as_slice()),
+                limit as usize,
+            ) {
                 Ok((zones, next)) => ok(
                     request_id,
                     response::Body::Zone(Box::new(ZoneResponse {
@@ -1188,12 +1267,12 @@ fn zone_handler(
                             .map(|zone| {
                                 stored_zone_to_proto(
                                     zone,
-                                    count_records(&context.store, &zone.apex, zone.class),
+                                    count_records(&snapshot, &zone.apex, zone.class),
                                 )
                             })
                             .collect(),
                         next_cursor: next.unwrap_or_default(),
-                        generation: context.store.generation(),
+                        generation: snapshot.generation,
                         ..Default::default()
                     })),
                 ),
@@ -1206,11 +1285,10 @@ fn zone_handler(
     }
 }
 
-fn count_records(store: &Store, apex: &str, class: u16) -> u64 {
+fn count_records(dataset: &crate::storage::model::Dataset, apex: &str, class: u16) -> u64 {
     let Ok(prefix) = key::encode_prefix(NS_RRSET, 0, class, apex) else {
         return 0;
     };
-    let dataset = store.dataset();
     u64::try_from(
         dataset
             .records
@@ -1272,7 +1350,15 @@ fn upstream_handler(
             .into_iter()
             .filter(|info| info.address == request.id)
             .collect(),
-        _ => all,
+        None => {
+            return error_response(
+                PROTOCOL_VERSION,
+                request_id,
+                StatusCode::INVALID_ARGUMENT,
+                "unknown upstream action",
+            )
+        }
+        Some(_) => all,
     };
     ok(
         request_id,
@@ -1284,10 +1370,6 @@ fn upstream_handler(
     )
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "lock poisoning is fatal in this codebase"
-)]
 fn config_handler(
     request: &ConfigRequest,
     request_id: u64,
@@ -1369,7 +1451,6 @@ fn config_handler(
             let dataset = context.store.dataset();
             match context.pipeline.reload(config.clone(), &dataset) {
                 Ok(warnings) => {
-                    *context.log_level.lock().expect("log level lock") = config.log.level.clone();
                     context.reloaded.store(true, Ordering::SeqCst);
                     context.log("configuration reloaded".to_owned());
                     ok(
@@ -1500,16 +1581,11 @@ fn storage_handler(
                     "import path is required",
                 );
             }
-            match context.store.import(Path::new(&request.path), None) {
+            match context
+                .store
+                .import(Path::new(&request.path), request.expected_generation)
+            {
                 Ok(dataset) => {
-                    if let Err(error) = context.pipeline.rebuild_index(&dataset) {
-                        return error_response(
-                            PROTOCOL_VERSION,
-                            request_id,
-                            StatusCode::RESOURCE_EXHAUSTED,
-                            &error,
-                        );
-                    }
                     context.metrics.commits();
                     ok(
                         request_id,
@@ -1532,17 +1608,14 @@ fn storage_handler(
     }
 }
 
-#[expect(
-    clippy::expect_used,
-    reason = "lock poisoning is fatal in this codebase"
-)]
+#[expect(clippy::expect_used, reason = "log lock poisoning is fatal")]
 fn log_handler(
     request: &LogRequest,
     request_id: u64,
     role: Role,
     context: &ControlContext,
 ) -> Response {
-    let Some(action) = request.action.as_known() else {
+    let Some(action) = request.action.and_then(|a| a.as_known()) else {
         return error_response(
             PROTOCOL_VERSION,
             request_id,
@@ -1572,7 +1645,7 @@ fn log_handler(
                     "level must be error, warn, info, debug or trace",
                 );
             }
-            *context.log_level.lock().expect("log level lock") = level.clone();
+            log::set_max_level(super::config::level_from(&level));
             ok(
                 request_id,
                 response::Body::Log(Box::new(LogResponse {
@@ -1600,7 +1673,7 @@ fn log_handler(
             ok(
                 request_id,
                 response::Body::Log(Box::new(LogResponse {
-                    level: context.log_level.lock().expect("log level lock").clone(),
+                    level: log::max_level().to_string().to_ascii_lowercase(),
                     lines,
                     ..Default::default()
                 })),
@@ -1733,7 +1806,7 @@ path = "{}"
         let dir = tempfile::tempdir().expect("tempdir");
         let context = context(dir.path());
         let put = request(request::Body::Record(Box::new(RecordRequest {
-            action: control::record_request::Action::Put.into(),
+            action: Some(control::record_request::Action::Put.into()),
             record: Some(record("www.example.lan", "192.0.2.5")).into(),
             ..Default::default()
         })));
@@ -1742,7 +1815,7 @@ path = "{}"
         assert_eq!(context.store.generation(), 1);
 
         let get = request(request::Body::Record(Box::new(RecordRequest {
-            action: control::record_request::Action::Get.into(),
+            action: Some(control::record_request::Action::Get.into()),
             record: Some(record("www.example.lan", "")).into(),
             ..Default::default()
         })));
@@ -1754,7 +1827,7 @@ path = "{}"
         assert_eq!(body.records[0].rdata[0], "192.0.2.5");
 
         let list = request(request::Body::Record(Box::new(RecordRequest {
-            action: control::record_request::Action::List.into(),
+            action: Some(control::record_request::Action::List.into()),
             limit: 10,
             ..Default::default()
         })));
@@ -1765,7 +1838,7 @@ path = "{}"
         assert_eq!(body.records.len(), 1);
 
         let delete = request(request::Body::Record(Box::new(RecordRequest {
-            action: control::record_request::Action::Delete.into(),
+            action: Some(control::record_request::Action::Delete.into()),
             record: Some(record("www.example.lan", "")).into(),
             ..Default::default()
         })));
@@ -1779,7 +1852,7 @@ path = "{}"
         let dir = tempfile::tempdir().expect("tempdir");
         let context = context(dir.path());
         let put = request(request::Body::Record(Box::new(RecordRequest {
-            action: control::record_request::Action::Put.into(),
+            action: Some(control::record_request::Action::Put.into()),
             record: Some(record("www.example.lan", "192.0.2.5")).into(),
             ..Default::default()
         })));
@@ -1822,12 +1895,62 @@ path = "{}"
         let dir = tempfile::tempdir().expect("tempdir");
         let context = context(dir.path());
         let put = request(request::Body::Record(Box::new(RecordRequest {
-            action: control::record_request::Action::Put.into(),
+            action: Some(control::record_request::Action::Put.into()),
             record: Some(record("www.example.lan", "192.0.2.5")).into(),
-            expected_generation: 7,
+            expected_generation: Some(7),
             ..Default::default()
         })));
         let response = handle(put, Role::Admin, &context);
         assert_eq!(response.status.code, StatusCode::FAILED_PRECONDITION);
+    }
+
+    #[test]
+    fn omitted_mutation_actions_are_rejected() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = context(dir.path());
+        for body in [
+            request::Body::Record(Box::new(RecordRequest {
+                record: Some(record("x.lan", "192.0.2.1")).into(),
+                ..Default::default()
+            })),
+            request::Body::Zone(Box::default()),
+            request::Body::Log(Box::new(LogRequest {
+                level: "debug".into(),
+                ..Default::default()
+            })),
+        ] {
+            assert_eq!(
+                handle(request(body), Role::Admin, &ctx).status.code,
+                StatusCode::INVALID_ARGUMENT
+            );
+        }
+        assert_eq!(ctx.store.generation(), 0);
+    }
+    #[test]
+    fn competing_control_server_leaves_original_socket_live() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = context(dir.path());
+        let path = dir.path().join("control.sock");
+        let first = ControlServer::start(path.clone(), ctx.clone(), 2).expect("start");
+        assert!(ControlServer::start(path.clone(), ctx, 2).is_err());
+        let _client = UnixStream::connect(&path).expect("original socket");
+        first.stop().expect("stop");
+        assert!(!path.exists());
+    }
+    #[test]
+    fn failed_index_build_prevents_durable_mutation() {
+        let dir = tempfile::tempdir().expect("dir");
+        let ctx = context(dir.path());
+        let bad = StoredRrset {
+            name: "bad.lan".into(),
+            rtype: 1,
+            class: 1,
+            ttl: 1,
+            rdatas: vec![vec![1]],
+            flags: 0,
+        };
+        assert!(ctx.store.put_record(bad, None).is_err());
+        assert_eq!(ctx.store.reload().expect("rescan").generation, 0);
+        assert_eq!(ctx.pipeline.index().generation(), 0);
     }
 }

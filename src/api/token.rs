@@ -12,9 +12,11 @@
 
 use std::collections::HashMap;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Write as _};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs::{self, File};
+use std::io::{self, Read as _, Write as _};
+use std::os::unix::fs::MetadataExt;
+#[cfg(test)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -106,6 +108,7 @@ impl fmt::Display for AuthFailure {
 pub enum TokenError {
     /// Filesystem failure.
     Io(io::Error),
+    Visible(io::Error),
     /// Malformed token file or arguments.
     Invalid(String),
 }
@@ -113,6 +116,7 @@ pub enum TokenError {
 impl fmt::Display for TokenError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::Visible(e)=>write!(f,"replacement visible; durability unconfirmed: {e}. List tokens; revoke and recreate any token whose secret was not received."),
             Self::Io(error) => write!(f, "token file: {error}"),
             Self::Invalid(message) => write!(f, "token file: {message}"),
         }
@@ -164,7 +168,8 @@ impl TokenStore {
     /// Returns [`TokenError`] for I/O failures, dangerous permissions, an
     /// unexpected owner, malformed lines, duplicate ids or too many tokens.
     pub fn load(path: &Path) -> Result<Self, TokenError> {
-        let metadata = fs::metadata(path)?;
+        let file = File::open(path)?;
+        let metadata = file.metadata()?;
         if metadata.mode() & 0o077 != 0 {
             return Err(TokenError::Invalid(format!(
                 "{} must not be accessible by group or others (mode {:04o})",
@@ -172,7 +177,9 @@ impl TokenStore {
                 metadata.mode() & 0o777
             )));
         }
-        if let Some(uid) = current_uid() {
+        {
+            let uid = current_uid()
+                .ok_or_else(|| TokenError::Invalid("cannot determine effective uid".into()))?;
             if metadata.uid() != uid {
                 return Err(TokenError::Invalid(format!(
                     "{} is owned by uid {}, expected uid {uid}",
@@ -181,7 +188,11 @@ impl TokenStore {
                 )));
             }
         }
-        let text = fs::read_to_string(path)?;
+        let mut text = String::new();
+        file.take(65537).read_to_string(&mut text)?;
+        if text.len() > 65536 {
+            return Err(TokenError::Invalid("token file exceeds 64 KiB".into()));
+        }
         Self::parse(&text)
     }
 
@@ -236,6 +247,9 @@ impl TokenStore {
     /// Returns [`AuthFailure`] for missing, malformed, unknown or rate-limited
     /// tokens.
     pub fn authenticate(&self, header: Option<&str>) -> Result<Identity, AuthFailure> {
+        self.authenticate_at(header, Instant::now())
+    }
+    fn authenticate_at(&self, header: Option<&str>, now: Instant) -> Result<Identity, AuthFailure> {
         let header = header.ok_or(AuthFailure::Missing)?;
         let (scheme, token) = header.split_once(' ').ok_or(AuthFailure::Invalid)?;
         if !scheme.eq_ignore_ascii_case("bearer") {
@@ -250,7 +264,7 @@ impl TokenStore {
         if digest.ct_eq(&entry.hash).unwrap_u8() != 1 {
             return Err(AuthFailure::Invalid);
         }
-        if !allow(&entry.window, entry.rate) {
+        if !allow(&entry.window, entry.rate, now) {
             return Err(AuthFailure::RateLimited);
         }
         Ok(Identity {
@@ -261,14 +275,12 @@ impl TokenStore {
     }
 }
 
-fn allow(window: &Mutex<Window>, rate: u32) -> bool {
+#[expect(clippy::expect_used, reason = "poisoning is fatal")]
+fn allow(window: &Mutex<Window>, rate: u32, now: Instant) -> bool {
     if rate == 0 {
         return true;
     }
-    let mut window = window
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let now = Instant::now();
+    let mut window = window.lock().expect("lock poisoned");
     if now.duration_since(window.started) >= Duration::from_secs(1) {
         window.started = now;
         window.count = 0;
@@ -281,7 +293,7 @@ fn allow(window: &Mutex<Window>, rate: u32) -> bool {
 }
 
 fn parse_entry(line: &str) -> Result<Entry, String> {
-    let fields: Vec<&str> = line.split('\t').collect();
+    let fields: Vec<&str> = line.split('\t').take(7).collect();
     if fields.len() != 6 {
         return Err("expected 6 tab-separated fields".to_owned());
     }
@@ -338,7 +350,6 @@ struct Record {
 }
 
 /// Result of creating a token.
-#[derive(Debug)]
 pub struct CreatedToken {
     /// Token to hand to the client once.
     pub token: String,
@@ -350,6 +361,15 @@ pub struct CreatedToken {
     pub scope: Scope,
 }
 
+impl fmt::Debug for CreatedToken {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CreatedToken")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
+}
 /// Create a token and atomically append it to the file.
 ///
 /// # Errors
@@ -366,6 +386,8 @@ pub fn create(
             "rate {rate} exceeds {MAX_RATE}"
         )));
     }
+    let lock = crate::io::staging::lock_file(path)?;
+    lock.lock()?;
     let mut records = load_records(path)?;
     if records.len() >= MAX_TOKENS {
         return Err(TokenError::Invalid(format!(
@@ -420,6 +442,8 @@ pub fn list(path: &Path) -> Result<Vec<(String, Scope, u32, String)>, TokenError
 /// Returns [`TokenError`] when the token does not exist or the file cannot be
 /// rewritten.
 pub fn revoke(path: &Path, id_or_name: &str) -> Result<String, TokenError> {
+    let lock = crate::io::staging::lock_file(path)?;
+    lock.lock()?;
     let mut records = load_records(path)?;
     let before = records.len();
     records.retain(|record| record.id != id_or_name && record.name != id_or_name);
@@ -433,7 +457,7 @@ pub fn revoke(path: &Path, id_or_name: &str) -> Result<String, TokenError> {
 }
 
 fn load_records(path: &Path) -> Result<Vec<Record>, TokenError> {
-    if !path.exists() {
+    if !path.try_exists()? {
         return Ok(Vec::new());
     }
     let store = TokenStore::load(path)?;
@@ -452,21 +476,7 @@ fn load_records(path: &Path) -> Result<Vec<Record>, TokenError> {
 }
 
 fn write_records(path: &Path, records: &[Record]) -> Result<(), TokenError> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let file_name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("api-tokens");
-    let temp = parent.join(format!(".{file_name}.tmp.{}", std::process::id()));
-    let result = (|| -> Result<(), TokenError> {
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .open(&temp)?;
-        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    crate::io::staging::replace(path, |file| {
         file.write_all(
             b"# dnxpro api tokens v1: id, scope, rate, name, salt, hash (tab-separated)\n",
         )?;
@@ -482,16 +492,11 @@ fn write_records(path: &Path, records: &[Record]) -> Result<(), TokenError> {
                 hex_encode(&record.hash)
             )?;
         }
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)?;
-        File::open(parent)?.sync_all()?;
         Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-    }
-    result
+    })?;
+    File::open(crate::io::staging::parent(path))
+        .and_then(|f| f.sync_all())
+        .map_err(TokenError::Visible)
 }
 
 fn digest(salt: &[u8; 16], id: &[u8; 8], secret: &[u8; 32]) -> [u8; 32] {
@@ -582,6 +587,10 @@ fn token_command_inner(args: &[String]) -> Result<(), TokenError> {
     let mut index = 0;
     while index < args.len() {
         match args[index].as_str() {
+            "--" => {
+                positional.extend_from_slice(&args[index + 1..]);
+                break;
+            }
             "--tokens" | "--file" => {
                 let value = args
                     .get(index + 1)
@@ -710,10 +719,15 @@ mod tests {
         let created = create(&path, "limited", Scope::Read, 1).expect("create");
         let store = TokenStore::load(&path).expect("load");
         let header = format!("Bearer {}", created.token);
-        assert!(store.authenticate(Some(&header)).is_ok());
+        let now = Instant::now();
+        assert!(store.authenticate_at(Some(&header), now).is_ok());
         assert_eq!(
-            store.authenticate(Some(&header)),
+            store.authenticate_at(Some(&header), now),
             Err(AuthFailure::RateLimited)
         );
+        assert!(store
+            .authenticate_at(Some(&header), now + Duration::from_secs(2))
+            .is_ok());
+        assert!(!format!("{created:?}").contains(&created.token));
     }
 }

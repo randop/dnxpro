@@ -6,7 +6,7 @@
 //! can speak the protocol without linking the server-only `core` handlers.
 
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixStream;
+
 use std::path::Path;
 use std::time::Duration;
 
@@ -65,9 +65,71 @@ pub fn write_frame(stream: &mut impl Write, body: &[u8], limit: usize) -> io::Re
 /// Returns I/O failures (socket missing, timeout, truncated frame) or protobuf
 /// decode failures.
 pub fn call(path: &Path, request: &Request, timeout: Duration) -> io::Result<Response> {
-    let mut stream = UnixStream::connect(path)?;
-    stream.set_read_timeout(Some(timeout))?;
-    stream.set_write_timeout(Some(timeout))?;
+    call_until(path, request, std::time::Instant::now() + timeout, &|| {
+        false
+    })
+}
+struct ControlStream<'a> {
+    socket: std::os::unix::net::UnixStream,
+    deadline: std::time::Instant,
+    stopped: &'a dyn Fn() -> bool,
+}
+impl ControlStream<'_> {
+    fn transfer(
+        &mut self,
+        mut operation: impl FnMut(&mut std::os::unix::net::UnixStream, Duration) -> io::Result<usize>,
+    ) -> io::Result<usize> {
+        loop {
+            if (self.stopped)() {
+                return Err(io::ErrorKind::ConnectionAborted.into());
+            }
+            let slice = super::ring::remaining(self.deadline)?.min(Duration::from_millis(100));
+            let result = operation(&mut self.socket, slice);
+            super::ring::remaining(self.deadline)?;
+            match result {
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    continue
+                }
+                other => return other,
+            }
+        }
+    }
+}
+impl Read for ControlStream<'_> {
+    fn read(&mut self, b: &mut [u8]) -> io::Result<usize> {
+        self.transfer(|s, t| {
+            s.set_read_timeout(Some(t))?;
+            s.read(b)
+        })
+    }
+}
+impl Write for ControlStream<'_> {
+    fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+        self.transfer(|s, t| {
+            s.set_write_timeout(Some(t))?;
+            s.write(b)
+        })
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.socket.flush()
+    }
+}
+pub(crate) fn call_until(
+    path: &Path,
+    request: &Request,
+    deadline: std::time::Instant,
+    stopped: &dyn Fn() -> bool,
+) -> io::Result<Response> {
+    let mut stream = ControlStream {
+        socket: super::ring::connect_unix(path, deadline, stopped)?,
+        deadline,
+        stopped,
+    };
     let bytes = request.encode_to_vec();
     write_frame(&mut stream, &bytes, MAX_REQUEST_FRAME)?;
     let response = read_frame(&mut stream, MAX_RESPONSE_FRAME)?;

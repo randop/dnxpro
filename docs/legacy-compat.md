@@ -20,12 +20,12 @@
 | `min-cache-ttl`, `max-cache-ttl` | none; a later rewrite `CLAMP_TTL` rule alters TTLs seen by clients | **Not supported** by design |
 | `neg-ttl`, `no-negcache` | none (nothing from upstream is cached) | **Not supported** by design |
 | `local-ttl`, `auth-ttl` | `local.*_ttl` | Supported |
-| `bogus-nxdomain` | POST `BOGUS_TO_NXDOMAIN` | Supported (rules engine later) |
-| `stop-dns-rebind`, `rebind-domain-ok` | POST `REBIND_PROTECT` + exceptions | Supported (rules engine later) |
-| `filter-AAAA` | POST `FILTER_AAAA` | Supported (rules engine later) |
+| `bogus-nxdomain` | POST `BOGUS_TO_NXDOMAIN` | Unsupported in v1 (`UNIMPLEMENTED`) |
+| `stop-dns-rebind`, `rebind-domain-ok` | POST `REBIND_PROTECT` + exceptions | Unsupported in v1 (`UNIMPLEMENTED`) |
+| `filter-AAAA` | POST `FILTER_AAAA` | Unsupported in v1 (`UNIMPLEMENTED`) |
 | `domain-needed`, `bogus-priv` | `server.*` | Supported |
 | `listen-address`, `interface`, `bind-interfaces` | `server.listen`, bind-device | Supported |
 | `port`, `edns-packet-max` | `server.listen`, `edns_udp_max` | Supported |
-| `dhcp-*`, `enable-ra`, `tftp-*` | — | **Not supported** (reported by importer) |
-| `dnssec*`, `ipset=`, `nftset=`, `conntrack`, `ptr-record` variants | — | Not in v1; importer lists each line explicitly |
+| `dhcp-*`, `enable-ra`, `tftp-*` | — | **Not supported** (identify and translate manually) |
+| `dnssec*`, `ipset=`, `nftset=`, `conntrack`, `ptr-record` variants | — | Not in v1; identify and translate manually |
 | `log-queries`, `log-facility` | `[log]` RAM ring | Different by design (NAND) |

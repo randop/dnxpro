@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use crate::core::codec::{self, Header, Message, Name};
 use crate::core::config::{Config, ForwardMode};
 use crate::core::forwarding::{ForwardError, Forwarder};
-use crate::core::local::{ip_to_reverse_name, reverse_name_to_ip, LocalIndex, LocalLookup};
+use crate::core::local::{ip_to_reverse_name, LocalIndex, LocalLookup};
 use crate::core::metrics::{Metrics, QueryLogEntry};
 use crate::io::uring::Capabilities;
 use crate::storage::model::Dataset;
@@ -43,7 +43,15 @@ struct Policy {
     bogus_priv: bool,
 }
 
+struct Reservation(Arc<std::sync::atomic::AtomicBool>);
+impl Drop for Reservation {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::Release)
+    }
+}
 struct Runtime {
+    epoch: u64,
+    acl: super::server::Acl,
     config: Config,
     index: Arc<LocalIndex>,
     forwarder: Arc<Forwarder>,
@@ -67,6 +75,7 @@ pub struct Resolution {
 /// The query pipeline shared by UDP workers, TCP handlers and the control
 /// plane.
 pub struct Pipeline {
+    publishing: Arc<std::sync::atomic::AtomicBool>,
     runtime: RwLock<Runtime>,
     metrics: Arc<Metrics>,
     capabilities: Capabilities,
@@ -110,7 +119,10 @@ impl Pipeline {
             0
         }));
         Ok(Self {
+            publishing: Arc::default(),
             runtime: RwLock::new(Runtime {
+                epoch: 0,
+                acl: super::server::Acl::new(&config).map_err(|e| e.to_string())?,
                 config,
                 index,
                 forwarder,
@@ -169,15 +181,52 @@ impl Pipeline {
     /// # Errors
     /// Returns a message when the index cannot be built under the RAM cap.
     pub fn rebuild_index(&self, dataset: &Dataset) -> Result<(), String> {
-        let config = {
-            let runtime = self.runtime.read().expect("pipeline lock");
-            runtime.config.clone()
-        };
-        let index = Arc::new(LocalIndex::build(dataset, &config)?);
-        let mut runtime = self.runtime.write().expect("pipeline lock");
-        runtime.index = index;
-        self.metrics.index_reloads();
-        Ok(())
+        loop {
+            let (config, epoch) = {
+                let r = self.runtime.read().expect("pipeline lock");
+                (r.config.clone(), r.epoch)
+            };
+            let index = Arc::new(LocalIndex::build(dataset, &config)?);
+            let mut r = self.runtime.write().expect("pipeline lock");
+            if epoch != r.epoch {
+                continue;
+            }
+            if index.generation() >= r.index.generation() {
+                r.index = index;
+                self.metrics.index_reloads();
+            }
+            return Ok(());
+        }
+    }
+    pub(super) fn allows(&self, ip: IpAddr) -> bool {
+        self.runtime.read().expect("pipeline lock").acl.allows(ip)
+    }
+    fn reserve(&self) -> Result<Reservation, String> {
+        self.publishing
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .map_err(|_| "index publication in progress; retry".to_owned())?;
+        Ok(Reservation(self.publishing.clone()))
+    }
+    pub(super) fn prepare(
+        self: &Arc<Self>,
+        dataset: &crate::storage::store::Candidate<'_>,
+    ) -> Result<Box<dyn FnOnce() + Send>, String> {
+        let reservation = self.reserve()?;
+        let index = Arc::new(LocalIndex::build_candidate(dataset, &self.config())?);
+        let pipeline = self.clone();
+        Ok(Box::new(move || {
+            let _reservation = reservation;
+            let mut r = pipeline.runtime.write().expect("pipeline lock");
+            if r.index.generation() <= index.generation() {
+                r.index = index;
+                pipeline.metrics.index_reloads();
+            }
+        }))
     }
 
     /// Atomically apply a new configuration and dataset.
@@ -186,6 +235,13 @@ impl Pipeline {
     /// Returns a message when configuration validation, the index build or
     /// the forwarder build fails. The old runtime remains active.
     pub fn reload(&self, config: Config, dataset: &Dataset) -> Result<Vec<String>, String> {
+        let _reservation = self.reserve()?;
+        let acl = super::server::Acl::new(&config).map_err(|e| e.to_string())?;
+        let capacity = if config.server.query_log {
+            config.server.query_log_entries as usize
+        } else {
+            0
+        };
         let warnings = config.validate().map_err(|err| err.to_string())?;
         let index = Arc::new(LocalIndex::build(dataset, &config)?);
         let forwarder = Arc::new(Forwarder::new(&config)?);
@@ -195,10 +251,26 @@ impl Pipeline {
             bogus_priv: config.server.bogus_priv,
         };
         let mut runtime = self.runtime.write().expect("pipeline lock");
+        if dataset.generation < runtime.index.generation() {
+            return Err("stale snapshot; retry reload".into());
+        }
+        let old = &runtime.config;
+        if old.admin_index.max_records != config.admin_index.max_records
+            || old.admin_index.ram_bytes != config.admin_index.ram_bytes
+            || old.control.admin_gids != config.control.admin_gids
+            || old.control.read_gids != config.control.read_gids
+        {
+            return Err("admin index limits and control groups require restart".into());
+        }
+        runtime.acl = acl;
+        runtime.epoch += 1;
+        log::set_max_level(super::config::level_from(&config.log.level));
         runtime.config = config;
         runtime.index = index;
         runtime.forwarder = forwarder;
         runtime.policy = policy;
+        drop(runtime);
+        self.metrics.configure_log(capacity);
         self.metrics.index_reloads();
         Ok(warnings)
     }
@@ -212,7 +284,7 @@ impl Pipeline {
             Ok(query) => query,
             Err(error) => {
                 self.metrics.malformed();
-                return formerr_bytes(request, &error.to_string());
+                return self.formerr(request, &error.to_string());
             }
         };
         if query.header.qr {
@@ -239,23 +311,21 @@ impl Pipeline {
         let encoded = if transport == Transport::Udp {
             match codec::serialize_udp(&resolution.response, ceiling) {
                 Ok(bytes) => {
-                    if resolution.response.header.tc {
+                    if bytes[2] & 2 != 0 {
                         self.metrics.truncated();
                     }
                     bytes
                 }
-                Err(_) => return formerr_bytes(request, "response does not fit"),
+                Err(_) => return self.formerr(request, "response does not fit"),
             }
         } else {
             match codec::serialize(&resolution.response, ceiling) {
                 Ok(bytes) => bytes,
-                Err(_) => return formerr_bytes(request, "response does not fit"),
+                Err(_) => return self.formerr(request, "response does not fit"),
             }
         };
         self.metrics.observe(started.elapsed());
-        if query.header.opcode == 0 {
-            self.finish_metrics(&resolution.response, resolution.source);
-        }
+        self.finish_metrics(&resolution.response, resolution.source);
         Some(encoded)
     }
 
@@ -304,6 +374,29 @@ impl Pipeline {
                 steps,
             );
         }
+        let mut opts = query
+            .additional
+            .iter()
+            .filter(|r| r.rtype == codec::rtype::OPT);
+        if let Some(opt) = opts.next() {
+            if opts.next().is_some() {
+                return self.finish(
+                    query,
+                    Message::response_for(query, 1),
+                    "error",
+                    started,
+                    steps,
+                );
+            }
+            if (opt.ttl >> 16) & 255 != 0 {
+                let mut reply = Message::response_for(query, 0);
+                reply.echo_opt(query, policy.edns_udp_max);
+                if let Some(rr) = reply.additional.last_mut() {
+                    rr.ttl |= 1 << 24
+                }
+                return self.finish(query, reply, "error", started, steps);
+            }
+        }
         let question = &query.questions[0];
         if question.qclass != codec::CLASS_IN {
             if trace {
@@ -330,6 +423,7 @@ impl Pipeline {
                 let mut response = Message::response_for(query, answer.rcode);
                 response.header.aa = answer.authoritative;
                 response.answers = answer.records;
+                response.authority.extend(answer.soa);
                 response.echo_opt(query, policy.edns_udp_max);
                 if trace {
                     steps.push(format!(
@@ -364,7 +458,7 @@ impl Pipeline {
             );
         }
         if policy.bogus_priv {
-            if let Some(address) = reverse_name_to_ip(&question.name.to_ascii()) {
+            if let Some(address) = super::local::reverse_address(&question.name) {
                 if is_private(address) {
                     if trace {
                         steps.push(format!("bogus-priv: {address} is private"));
@@ -449,6 +543,12 @@ impl Pipeline {
         }
     }
 
+    fn formerr(&self, request: &[u8], detail: &str) -> Option<Vec<u8>> {
+        let bytes = formerr_bytes(request, detail)?;
+        self.metrics.answers();
+        self.metrics.formerr();
+        Some(bytes)
+    }
     fn finish_metrics(&self, response: &Message, source: &'static str) {
         self.metrics.answers();
         match source {
@@ -463,6 +563,7 @@ impl Pipeline {
                     self.metrics.nodata();
                 }
             }
+            1 => self.metrics.formerr(),
             2 => self.metrics.servfail(),
             3 => self.metrics.nxdomain(),
             4 => self.metrics.notimp(),
@@ -474,7 +575,7 @@ impl Pipeline {
 
 /// Build a FORMERR response when the header is readable.
 fn formerr_bytes(request: &[u8], detail: &str) -> Option<Vec<u8>> {
-    if request.len() < 12 {
+    if request.len() < 12 || request[2] & 0x80 != 0 {
         return None;
     }
     let id = u16::from_be_bytes([request[0], request[1]]);
@@ -522,7 +623,7 @@ pub fn reverse_name_for(address: IpAddr) -> String {
 pub fn display_name(name: &Name) -> String {
     let text = name.to_ascii();
     if text.len() > 253 {
-        text[..253].to_owned()
+        text[..text.floor_char_boundary(253)].to_owned()
     } else {
         text
     }
@@ -720,5 +821,75 @@ local_ttl = 30
         );
         assert_eq!(resolution.response.answers.len(), 1);
         assert_eq!(pipeline.index().generation(), 9);
+    }
+
+    #[test]
+    fn edns_errors_and_minimal_response_metrics() {
+        let p = pipeline(config(), &dataset());
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        let mut q = query("www.example.lan", 1);
+        q.additional.push(codec::Record {
+            name: Name::root(),
+            rtype: codec::rtype::OPT,
+            class: 1232,
+            ttl: 1 << 16,
+            rdata: codec::Rdata::Opt(vec![]),
+        });
+        let reply = p.resolve_message(&q, ip, false).response;
+        assert!(reply.answers.is_empty());
+        assert_eq!(reply.opt().expect("extended code").ttl >> 24, 1);
+        q.additional.push(q.additional[0].clone());
+        assert_eq!(p.resolve_message(&q, ip, false).response.header.rcode, 1);
+        let mut malformed = [0; 12];
+        malformed[5] = 1;
+        assert!(p.handle(&malformed, ip, Transport::Udp).is_some());
+        malformed[2] = 128;
+        assert!(p.handle(&malformed, ip, Transport::Udp).is_none());
+        let counts = p.metrics().counters.snapshot();
+        assert!(counts.contains(&("answers_formerr".into(), 1)));
+        assert!(counts.contains(&("answers".into(), 1)));
+    }
+    #[test]
+    fn reload_rejects_empty_acl_and_older_dataset() {
+        let mut data = dataset();
+        let p = pipeline(config(), &data);
+        let ip = IpAddr::from([127, 0, 0, 1]);
+        assert!(p.allows(ip));
+        let mut next = config();
+        next.acl.allow.clear();
+        assert!(p.reload(next.clone(), &data).is_err());
+        assert!(p.allows(ip));
+        next.acl.allow.push("10.0.0.0/8".into());
+        data.generation = 4;
+        p.reload(next, &data).expect("reload");
+        assert!(!p.allows(ip));
+        p.rebuild_index(&dataset()).expect("stale");
+        assert_eq!(p.index().generation(), 4);
+    }
+    #[test]
+    fn nxdomain_includes_soa_and_empty_nonterminals_exist() {
+        let mut data = dataset();
+        let mut rr = data.records.values().next().expect("record").clone();
+        rr.name = "www.sub.example.lan".into();
+        data.put(rr.clone()).expect("descendant");
+        rr.name = "example.lan".into();
+        rr.rtype = codec::rtype::SOA;
+        rr.rdatas = vec![vec![0; 22]];
+        data.put(rr).expect("soa");
+        let p = pipeline(config(), &data);
+        let ask = |name| {
+            p.resolve_message(
+                &query(name, codec::rtype::ANY),
+                IpAddr::from([127, 0, 0, 1]),
+                false,
+            )
+            .response
+        };
+        let missing = ask("absent.example.lan");
+        assert_eq!(missing.header.rcode, 3);
+        assert_eq!(missing.authority[0].rtype, codec::rtype::SOA);
+        let sub = ask("sub.example.lan");
+        assert_eq!(sub.header.rcode, 0);
+        assert!(sub.answers.is_empty());
     }
 }

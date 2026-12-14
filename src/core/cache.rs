@@ -42,16 +42,16 @@ pub fn stats(index: &LocalIndex) -> CacheStats {
 #[must_use]
 pub fn dump<'a>(index: &'a LocalIndex, name: Option<&str>, limit: usize) -> Vec<&'a StoredRrset> {
     let limit = limit.clamp(1, 1_000);
+    let name = name.map(|s| s.trim_end_matches('.').to_ascii_lowercase());
     index
         .records()
-        .filter(|record| match name {
+        .filter(|record| match name.as_deref() {
             None => true,
             Some(filter) => {
-                let filter = filter.trim_end_matches('.').to_ascii_lowercase();
                 record.name == filter
                     || record
                         .name
-                        .strip_suffix(&filter)
+                        .strip_suffix(filter)
                         .is_some_and(|prefix| prefix.ends_with('.'))
             }
         })

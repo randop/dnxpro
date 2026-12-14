@@ -14,17 +14,22 @@ start() {
     if [ -e "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
         echo "dnxpro: already running"; return 0
     fi
-    rm -f "$SOCKET"
     printf 'Starting dnxpro: '
     start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- --config "$CONFIG"
     # Wait (bounded) for the control socket to appear: ready means the
     # daemon bound its listeners and opened the store.
     i=0
-    while [ ! -S "$SOCKET" ] && [ $i -lt 50 ]; do
+    while [ $i -lt 50 ]; do
+        if [ -s "$PIDFILE" ]; then
+            pid=$(cat "$PIDFILE")
+            kill -0 "$pid" 2>/dev/null || break
+            if [ -S "$SOCKET" ]; then echo ready; return 0; fi
+        fi
         sleep 0.2 2>/dev/null || sleep 1
         i=$((i + 1))
     done
-    if [ -S "$SOCKET" ]; then echo "ready"; else echo "started (socket not seen yet)"; fi
+    echo "failed to become ready" >&2
+    return 1
 }
 
 stop() {
@@ -38,7 +43,7 @@ stop() {
         done
         start-stop-daemon -K -p "$PIDFILE" -s KILL 2>/dev/null || true
     fi
-    rm -f "$PIDFILE" "$SOCKET"
+    rm -f "$PIDFILE"
     echo "done"
 }
 

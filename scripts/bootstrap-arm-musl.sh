@@ -7,10 +7,9 @@
 # hash so it can be pinned from a known-good download.
 set -eu
 
-MUSL_CC_URL="${MUSL_CC_URL:-https://musl.cc/armv7-linux-musleabihf-cross.tgz}"
+MUSL_CC_URL="${MUSL_CC_URL:-https://musl.cc/armv7l-linux-musleabihf-cross.tgz}"
 INSTALL_DIR="${HOME}/opt/armv7l-linux-musleabihf-cross"
-WORK_DIR="${TMPDIR:-/tmp}/dnxpro-musl-bootstrap.$$"
-mkdir -p "${WORK_DIR}"
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/dnxpro-musl-bootstrap.XXXXXX")
 trap 'rm -rf "${WORK_DIR}"' EXIT INT TERM
 
 echo "==> downloading ${MUSL_CC_URL}"
@@ -50,4 +49,4 @@ EOF
 file "${WORK_DIR}/hello"
 
 echo "Bootstrap complete. Add the toolchain to PATH for .cargo/config.toml:"
-echo "  export PATH=\"${INSTALL_DIR}/bin:\$PATH\""
+echo "  export PATH=\"$(dirname "$ARM_GCC"):\$PATH\""

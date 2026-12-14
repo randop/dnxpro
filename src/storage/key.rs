@@ -63,7 +63,7 @@ impl std::error::Error for KeyError {}
 /// longer than 255 wire bytes.
 pub fn canonical_name(input: &str) -> Result<String, KeyError> {
     let trimmed = input.strip_suffix('.').unwrap_or(input);
-    if trimmed.is_empty() || trimmed == "." {
+    if input == "." {
         return Ok(".".to_owned());
     }
     if trimmed.len() > 253 {
@@ -170,6 +170,14 @@ pub fn decode(key: &[u8]) -> Result<DecodedKey, KeyError> {
             .ok_or(KeyError("name length overflow"))?;
         let label = key.get(cursor..end).ok_or(KeyError("truncated label"))?;
         let label = std::str::from_utf8(label).map_err(|_| KeyError("non-ASCII label"))?;
+        if len > 63
+            || end > 261
+            || !label.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'-' | b'_' | b'*')
+            })
+        {
+            return Err(KeyError("noncanonical label"));
+        }
         labels.push(label.to_owned());
         cursor = end;
     }
@@ -249,5 +257,17 @@ mod tests {
         assert!(canonical_name(&format!("{too_long}.example")).is_err());
         let many = vec!["a"; 130].join(".");
         assert!(canonical_name(&many).is_err());
+    }
+    #[test]
+    fn canonical_storage_boundaries() {
+        assert_eq!(canonical_name(".").expect("root"), ".");
+        for name in ["", "..", "name..", "a..b"] {
+            assert!(canonical_name(name).is_err())
+        }
+        for b in *b"A.@" {
+            let mut k = encode(NS_RRSET, 0, 1, "a", 1).expect("key");
+            k[8] = b;
+            assert!(decode(&k).is_err());
+        }
     }
 }

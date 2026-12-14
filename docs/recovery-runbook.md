@@ -18,8 +18,10 @@
   acknowledged edit survives restart. Check the generation:
   `dnxtool status` (storage generation) and `dnxtool storage status`.
 - If the engine reports corrupt committed state at startup, it fails
-  closed (no automatic destructive repair). Restore from an export:
-  `dnxtool storage import <backup.snap>`.
+  closed (no automatic destructive repair). With dnxpro stopped, move the damaged directory aside intact.
+  Point `storage.path` at an empty writable directory and start dnxpro.
+  Once the control socket is ready, run `dnxtool storage import <backup.snap>`
+  followed by `dnxtool storage verify`.
 - Generation conflicts (`FAILED_PRECONDITION`, REST 412) mean another
   writer committed first; re-read (`GET` with the current ETag) and retry.
 - Verify integrity any time with `dnxtool storage verify`.

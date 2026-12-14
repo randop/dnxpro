@@ -46,17 +46,7 @@ fn now() -> String {
     format!("{:>8.3}s", start.elapsed().as_secs_f64())
 }
 
-fn level_from(text: &str) -> log::LevelFilter {
-    match text.trim().to_ascii_lowercase().as_str() {
-        "off" => log::LevelFilter::Off,
-        "error" => log::LevelFilter::Error,
-        "warn" | "warning" => log::LevelFilter::Warn,
-        "debug" => log::LevelFilter::Debug,
-        "trace" => log::LevelFilter::Trace,
-        _ => log::LevelFilter::Info,
-    }
-}
-
+use dnxpro::core::config::level_from;
 fn usage() {
     println!(
         "dnxpro {} — memory-bounded DNS forwarder\n\
@@ -131,6 +121,13 @@ fn main() {
         return;
     }
 
+    let signal_stop = Arc::new(AtomicBool::new(false));
+    let reload = Arc::new(AtomicBool::new(false));
+    let dump = Arc::new(AtomicBool::new(false));
+    if let Err(e) = install_signals(&signal_stop, &reload, &dump) {
+        eprintln!("installing signals: {e}");
+        std::process::exit(1)
+    }
     let server = match Server::start(config, config_path.clone()) {
         Ok(server) => server,
         Err(error) => {
@@ -143,13 +140,13 @@ fn main() {
     }
 
     let stop = server.stop_flag();
-    let reload = Arc::new(AtomicBool::new(false));
-    let dump = Arc::new(AtomicBool::new(false));
-    if let Err(error) = install_signals(&stop, &reload, &dump) {
-        log::error!("installing signal handlers: {error}");
-    }
-
-    while !stop.load(Ordering::SeqCst) {
+    let mut failed = false;
+    while !stop.load(Ordering::SeqCst) && !signal_stop.load(Ordering::SeqCst) {
+        if server.listener_exited() && !stop.load(Ordering::SeqCst) {
+            log::error!("DNS listener exited unexpectedly");
+            failed = true;
+            break;
+        }
         if reload.swap(false, Ordering::SeqCst) {
             match server.reload() {
                 Ok(warnings) => {
@@ -173,6 +170,9 @@ fn main() {
     if let Err(error) = server.stop() {
         eprintln!("dnxpro: shutdown error: {error}");
         std::process::exit(1);
+    }
+    if failed {
+        std::process::exit(1)
     }
 }
 

@@ -11,8 +11,23 @@ use std::time::{Duration, Instant};
 
 /// Histogram bucket ceilings in microseconds.
 pub const LATENCY_BUCKETS_MICROS: &[u64] = &[
-    50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000, 25_000, 50_000, 100_000, 250_000, 500_000,
-    1_000_000, 5_000_000, 10_000_000,
+    50,
+    100,
+    250,
+    500,
+    1_000,
+    2_500,
+    5_000,
+    10_000,
+    25_000,
+    50_000,
+    100_000,
+    250_000,
+    500_000,
+    1_000_000,
+    5_000_000,
+    10_000_000,
+    u64::MAX,
 ];
 
 macro_rules! counters {
@@ -92,7 +107,7 @@ pub struct Metrics {
     latency: Vec<AtomicU64>,
     started: Instant,
     query_log: Mutex<VecDeque<QueryLogEntry>>,
-    query_log_capacity: usize,
+    query_log_capacity: std::sync::atomic::AtomicUsize,
     sequence: AtomicU64,
 }
 
@@ -112,7 +127,7 @@ impl Metrics {
                 .collect(),
             started: Instant::now(),
             query_log: Mutex::new(VecDeque::with_capacity(query_log_capacity.min(4096))),
-            query_log_capacity,
+            query_log_capacity: query_log_capacity.into(),
             sequence: AtomicU64::new(1),
         }
     }
@@ -125,7 +140,7 @@ impl Metrics {
 
     /// Record one query latency.
     pub fn observe(&self, elapsed: Duration) {
-        let micros = u64::try_from(elapsed.as_micros()).unwrap_or(u64::MAX);
+        let micros = u64::try_from(elapsed.as_nanos().div_ceil(1000)).unwrap_or(u64::MAX);
         let index = LATENCY_BUCKETS_MICROS
             .iter()
             .position(|ceiling| micros <= *ceiling)
@@ -145,17 +160,26 @@ impl Metrics {
 
     /// Append a query-log entry when logging is enabled.
     pub fn log_query(&self, entry: QueryLogEntry) {
-        if self.query_log_capacity == 0 {
+        let mut log = self.query_log.lock().expect("query log lock");
+        let capacity = self.query_log_capacity.load(Ordering::Relaxed);
+        if capacity == 0 {
             return;
         }
         let sequence = self.sequence.fetch_add(1, Ordering::Relaxed);
-        let mut log = self.query_log.lock().expect("query log lock");
-        if log.len() == self.query_log_capacity {
+        if log.len() == capacity {
             log.pop_front();
         }
         log.push_back(QueryLogEntry { sequence, ..entry });
     }
 
+    #[cfg(feature = "server")]
+    pub(super) fn configure_log(&self, capacity: usize) {
+        let mut log = self.query_log.lock().expect("query log lock");
+        self.query_log_capacity.store(capacity, Ordering::Relaxed);
+        while log.len() > capacity {
+            log.pop_front();
+        }
+    }
     /// Tail the query log, oldest first.
     #[must_use]
     pub fn query_log(&self, limit: usize) -> Vec<QueryLogEntry> {
@@ -208,7 +232,10 @@ mod tests {
         let metrics = Metrics::new(2);
         metrics.observe(Duration::from_micros(40));
         metrics.observe(Duration::from_millis(2));
+        metrics.observe(Duration::from_secs(10));
+        metrics.observe(Duration::from_micros(10_000_001));
         let histogram = metrics.latency();
+        assert_eq!(histogram[15..], [(10_000_000, 1), (u64::MAX, 1)]);
         assert_eq!(histogram[0].1, 1);
         assert_eq!(histogram[5].1, 1);
         metrics.queries();
@@ -232,5 +259,12 @@ mod tests {
         let entries = metrics.query_log(10);
         assert_eq!(entries.len(), 2);
         assert_eq!(entries[1].name, "n4.example");
+        #[cfg(feature = "server")]
+        {
+            metrics.configure_log(1);
+            assert_eq!(metrics.query_log(10)[0].sequence, 5);
+            metrics.configure_log(0);
+            assert!(metrics.query_log(10).is_empty());
+        }
     }
 }

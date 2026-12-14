@@ -494,7 +494,7 @@ def dns_query(host, port, name, qtype_name, transport):
             data, _peer = sock.recvfrom(65535)
     parsed = parse_dns(data)
     if parsed["id"] != txid:
-        print(f"warning: id mismatch {parsed['id']} != {txid}", file=sys.stderr)
+        raise SystemExit(f"id mismatch {parsed['id']} != {txid}")
     print(f"rcode={parsed['rcode']}")
     print(f"answers={parsed['answers']}")
     for ip in parsed["ips"]:
@@ -574,6 +574,7 @@ wait_for_daemon() {
 }
 
 start_daemon() {
+    [ -z "$DAEMON_PID" ] || fatal "previous daemon not cleaned up"
     : >"$DAEMON_LOG"
     "$DNXPRO_BIN" --config "$CONFIG_FILE" >>"$DAEMON_LOG" 2>&1 &
     DAEMON_PID=$!
@@ -634,7 +635,7 @@ shutdown_daemon_via_tool() {
     if wait_pid_exit "$DAEMON_PID" 10; then
         pass "daemon exited after dnxtool shutdown"
     else
-        fail "daemon did not exit after dnxtool shutdown"
+        fatal "daemon did not exit after dnxtool shutdown"
     fi
     DAEMON_PID=""
 }
@@ -656,6 +657,7 @@ main() {
     write_helper
 
     if [ "$SKIP_BUILD" != "1" ]; then
+        cd "$ROOT_DIR" || fatal "cannot enter repository"
         printf '==> building binaries (profile=%s)\n' "$PROFILE"
         if [ "$PROFILE" = "release" ]; then
             cargo build --release --quiet --bin dnxpro --bin dnxtool --bin dnxapi \

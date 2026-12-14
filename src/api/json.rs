@@ -28,6 +28,7 @@ pub const MAX_OBJECT_MEMBERS: usize = 64;
 pub const MAX_ARRAY_ITEMS: usize = 1024;
 /// Largest serialized document this codec will produce, in bytes. Callers
 /// (the HTTP server) enforce a tighter 256 KiB response cap on top.
+#[cfg(feature = "api-json")]
 const MAX_ENCODED: usize = 1024 * 1024;
 
 /// A JSON value.
@@ -269,37 +270,105 @@ pub fn encode_string(text: &str, out: &mut String) {
 /// deserializer sees them. The scan is string-aware so brackets inside string
 /// literals do not count.
 fn check_bounds(input: &[u8]) -> Result<(), JsonError> {
-    let mut depth = 0usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    let mut string_len = 0usize;
-    for (index, byte) in input.iter().enumerate() {
-        if in_string {
-            string_len += 1;
-            if string_len > MAX_STRING {
-                return Err(JsonError::new(index, "string length limit exceeded"));
-            }
-            if escaped {
-                escaped = false;
-            } else if *byte == b'\\' {
-                escaped = true;
-            } else if *byte == b'"' {
-                in_string = false;
-            }
+    // The deserializer checks grammar; count tokens even in ignored fields.
+    let mut stack: Vec<(u8, usize, bool)> = Vec::new();
+    let mut i = 0;
+    while i < input.len() {
+        let b = input[i];
+        i += 1;
+        if b.is_ascii_whitespace() {
             continue;
         }
-        match byte {
-            b'"' => {
-                in_string = true;
-                string_len = 0;
+        if let Some((kind, n, start)) = stack.last_mut() {
+            if b == b',' {
+                *start = true;
+                continue;
             }
-            b'{' | b'[' => {
-                depth += 1;
-                if depth > MAX_DEPTH {
-                    return Err(JsonError::new(index, "nesting depth limit exceeded"));
+            if *start && !matches!(b, b']' | b'}') {
+                *start = false;
+                *n += 1;
+                let cap = if *kind == b'[' {
+                    MAX_ARRAY_ITEMS
+                } else {
+                    MAX_OBJECT_MEMBERS
+                };
+                if *n > cap {
+                    return Err(JsonError::new(i, "too many items"));
                 }
             }
-            b'}' | b']' => depth = depth.saturating_sub(1),
+        }
+        match b {
+            b'[' | b'{' => {
+                if stack.len() >= MAX_DEPTH {
+                    return Err(JsonError::new(i, "nesting too deep"));
+                }
+                stack.push((b, 0, true));
+            }
+            b']' | b'}' => {
+                stack.pop();
+            }
+            b'"' => {
+                let mut len = 0;
+                loop {
+                    let c = *input
+                        .get(i)
+                        .ok_or_else(|| JsonError::new(i, "unterminated string"))?;
+                    i += 1;
+                    if c == b'"' {
+                        break;
+                    }
+                    len += if c != b'\\' {
+                        1
+                    } else if input.get(i) == Some(&b'u') {
+                        i += 1;
+                        let unit = |at: usize| {
+                            input
+                                .get(at..at + 4)
+                                .and_then(|s| std::str::from_utf8(s).ok())
+                                .and_then(|s| u16::from_str_radix(s, 16).ok())
+                                .ok_or_else(|| JsonError::new(at, "invalid Unicode escape"))
+                        };
+                        let n = unit(i)?;
+                        i += 4;
+                        if (0xd800..=0xdbff).contains(&n) {
+                            if input.get(i..i + 2) != Some(b"\\u")
+                                || !(0xdc00..=0xdfff).contains(&unit(i + 2)?)
+                            {
+                                return Err(JsonError::new(i, "invalid surrogate pair"));
+                            }
+                            i += 6;
+                            4
+                        } else {
+                            char::from_u32(n.into())
+                                .ok_or_else(|| JsonError::new(i, "invalid surrogate"))?
+                                .len_utf8()
+                        }
+                    } else {
+                        i += 1;
+                        1
+                    };
+                    if len > MAX_STRING {
+                        return Err(JsonError::new(i, "string too long"));
+                    }
+                }
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i - 1;
+                while input
+                    .get(i)
+                    .is_some_and(|c| matches!(c, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
+                {
+                    i += 1
+                }
+                if input[start..i]
+                    .iter()
+                    .filter(|c| c.is_ascii_digit())
+                    .count()
+                    > MAX_NUMBER_DIGITS
+                {
+                    return Err(JsonError::new(i, "too many digits"));
+                }
+            }
             _ => {}
         }
     }
@@ -432,11 +501,13 @@ mod tests {
     }
 
     #[derive(Debug, Default, serde::Deserialize, PartialEq)]
+    #[cfg(feature = "api-json")]
     struct Numbers {
         big: Option<u64>,
         neg: Option<i64>,
     }
 
+    #[cfg(feature = "api-json")]
     #[test]
     fn round_trips_documents() {
         let text = br#"{"a":1,"c":"x\n\u00e9"}"#;
@@ -453,6 +524,7 @@ mod tests {
         assert_eq!(reparsed.c.as_deref(), Some("x\n\u{e9}\u{1f600}"));
     }
 
+    #[cfg(feature = "api-json")]
     #[test]
     fn numbers_keep_full_u64_precision() {
         let value: Numbers =
@@ -477,6 +549,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "api-json")]
     #[test]
     fn rejects_floats_and_leading_zeroes() {
         #[derive(Debug, Default, serde::Deserialize)]
@@ -503,6 +576,7 @@ mod tests {
         assert_eq!(ok.a, Some(7));
     }
 
+    #[cfg(feature = "api-json")]
     #[test]
     fn rejects_excessive_depth() {
         let text = format!(
@@ -547,6 +621,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "api-json")]
     #[test]
     fn rejects_trailing_characters() {
         assert!(
@@ -570,6 +645,7 @@ mod tests {
         let mut out = String::new();
         encode_string("say \"hi\" \\ done", &mut out);
         assert_eq!(out, "\"say \\\"hi\\\" \\\\ done\"");
+        #[cfg(feature = "api-json")]
         assert_eq!(
             from_slice::<String>(out.as_bytes())
                 .expect("parse")
@@ -593,5 +669,30 @@ mod tests {
         assert_eq!(value.get("on").and_then(Value::as_bool), Some(true));
         assert_eq!(value.get("ttl").map(Value::type_name), Some("number"));
         assert_eq!(Value::Null.type_name(), "null");
+    }
+
+    #[cfg(not(feature = "api-json"))]
+    #[test]
+    fn disabled() {
+        assert!(from_slice::<Doc>(b"{}").is_err());
+    }
+    #[test]
+    fn boundaries() {
+        for extra in 0..=1 {
+            for text in [
+                format!("[{}]", vec!["0"; 1024 + extra].join(",")),
+                format!(
+                    "{{{}}}",
+                    (0..64 + extra)
+                        .map(|i| format!("\"k{i}\":0"))
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
+                "1".repeat(20 + extra),
+                format!("\"{}\"", r"\u0061".repeat(MAX_STRING + extra)),
+            ] {
+                assert_eq!(check_bounds(text.as_bytes()).is_ok(), extra == 0);
+            }
+        }
     }
 }

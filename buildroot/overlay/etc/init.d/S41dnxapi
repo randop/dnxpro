@@ -38,13 +38,16 @@ start() {
 stop() {
     printf 'Stopping dnxapi: '
     if [ -f "$PIDFILE" ]; then
-        start-stop-daemon -K -p "$PIDFILE" -s TERM
+        pid=$(cat "$PIDFILE")
+        start-stop-daemon -K -p "$PIDFILE" -x "$DAEMON" -s TERM
         i=0
-        while [ -e "$PIDFILE" ] && [ $i -lt 25 ]; do
+        while [ "$(readlink "/proc/$pid/exe")" = "$DAEMON" ] && [ $i -lt 25 ]; do
             sleep 0.2 2>/dev/null || sleep 1
             i=$((i + 1))
         done
-        start-stop-daemon -K -p "$PIDFILE" -s KILL 2>/dev/null || true
+        if [ "$(readlink "/proc/$pid/exe")" = "$DAEMON" ] && [ "$(cat "$PIDFILE")" = "$pid" ]; then
+            start-stop-daemon -K -p "$PIDFILE" -x "$DAEMON" -s KILL 2>/dev/null || true
+        fi
     fi
     rm -f "$PIDFILE"
     echo "done"

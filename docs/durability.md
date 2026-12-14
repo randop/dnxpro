@@ -6,6 +6,10 @@ at commit time on the Coordinode LSM (plan section 9.6).
 
 ## Commit path
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:8209dcd56fd10d4e09ea54cf67593622a175fec08c1cf7173f07ef5976a6a32b -->
+
 1. Validate the change (canonical name, record/zone shape, dataset caps,
    optional `expected_generation`).
 2. Plan the commit from the requested mutation alone (`Mutation` in
@@ -15,7 +19,10 @@ at commit time on the Coordinode LSM (plan section 9.6).
    recounted per commit), and the `WriteBatch` contains only the
    affected RRset/zone keys. No whole-dataset clone is made (decision D-26). Import is
    the one bulk path: it diffs the imported dataset against the current
-   one and applies that diff as a single batch.
+   one and applies that diff as a single batch. Before writing, the daemon
+   builds the serving index from a view of the proposed dataset. If the index
+   cannot be built, the worker rejects the change without applying the batch.
+
 3. Apply the batch plus the `DatabaseMetadata` generation bump as **one
    atomic `WriteBatch` at a single engine seqno** (all-or-nothing
    visibility: the seqno is published only after the flush below
@@ -26,8 +33,16 @@ at commit time on the Coordinode LSM (plan section 9.6).
 5. Publish the seqno, apply the same targeted update to the in-memory
    dataset copy-on-write (`Arc::make_mut`: in place when uniquely owned,
    shared-map clone only while a reader still holds the previous Arc),
-   swap it in (and rebuild the RAM admin index in the pipeline), update
-   the on-disk byte accounting, and acknowledge the caller.
+   publish the prepared index and dataset, update the on-disk byte
+   accounting, and acknowledge the caller.
+
+If applying or persisting a batch fails, the worker rejects further changes,
+flushes and compaction until recovery. Reload retries persistence and scans
+through the pending sequence number. It publishes the recovered dataset and
+byte estimate only after confirming the pending generation. An installed
+flush can survive a failed acknowledgment; check the generation before retrying.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 All steps above execute on the dedicated storage worker thread
 (`src/storage/worker.rs`), which owns the engine for its whole lifetime.
@@ -48,16 +63,27 @@ Crash outcomes (engine invariants, verified against the pinned engine):
 
 ## Recovery
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:862459cea10ba52ab2d29fcf3c98e53fa00190b68e2bde805e1e48e403757523 -->
+
 Startup opens the tree with its directory lock: the engine recovers from
 its own manifest (installing every complete synced flush, leaving out any
 flush a power loss cut short), sequence numbers resume past the highest
 persisted seqno, and the complete dataset is scanned from the
-`0x01`/`0x02`/`0x05` key ranges into RAM. Corrupt committed state fails
-the open closed — there is no automatic destructive repair; restore from
-an export (`dnxtool storage import`) instead. A stale directory lock from
-an unclean shutdown is released by the kernel on process death; within
-one process, `Store` drop closes the tree and waits for its background
-parts before the directory can be reopened.
+`0x01`/`0x02`/`0x05` key ranges into RAM. If committed state is corrupt,
+startup fails. There is no automatic destructive repair.
+
+1. Stop `dnxpro` and move the damaged directory aside intact.
+2. Point `storage.path` at an empty writable directory and start `dnxpro`.
+3. Wait for the control socket. Import requires a running daemon: run
+   `dnxtool storage import <backup.snap>`, then `dnxtool storage verify`.
+
+The kernel releases the directory lock when the process dies. Within
+one process, call `Store::shutdown` to join the worker and release the
+directory before reopening. Drop disconnects the queue without waiting.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Wear discipline
 

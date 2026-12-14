@@ -13,12 +13,15 @@ scripts/arm-release.sh          # io_uring ABI gate, then cargo build --release 
 scripts/check-static-arm.sh     # ELF32 ARM, no INTERP/NEEDED, size budget (2 MiB each)
 ```
 
-`.cargo/config.toml` selects the cross linker, `-C target-feature=+crt-static`,
-and `--cfg io_uring_skip_arch_check` for the pinned `io-uring =0.7.17`. The
+`.cargo/config.toml` selects the cross linker and `-C target-feature=+crt-static`.
+Only `scripts/arm-release.sh` supplies `--cfg io_uring_skip_arch_check` for the pinned `io-uring =0.7.17`. The
 cfg bypass is allowed only while `scripts/check-io-uring-abi.sh` passes
-(see `docs/io-uring.md`). `cargo check --target armv7-unknown-linux-musleabihf`
+(see `docs/io-uring.md`). `scripts/arm-release.sh check --target armv7-unknown-linux-musleabihf`
 must pass in CI. Never ship dynamic glibc/uClibc builds for the board, and
 never copy partition strings or offsets from documentation into scripts.
+
+Remote API access requires an authenticated encrypted tunnel terminating on
+loopback. Even with `--allow-remote`, dnxapi refuses non-loopback listeners.
 
 ## Overlay (`buildroot/overlay/`)
 
@@ -51,5 +54,5 @@ dnxpro owns :53 (rollback: re-enable the vendor service per the runbook).
 - Dependency direction: `cargo tree` checks that `hyper` is absent from
   `dnxpro`/`dnxtool` builds and that no LSM/storage crate reaches
   `dnxtool`/`dnxapi`.
-- ARM: `cargo check --target armv7-unknown-linux-musleabihf --all-targets`,
+- ARM: `scripts/arm-release.sh check --target armv7-unknown-linux-musleabihf --all-targets`,
   plus the ABI gate and static-ELF checks in the ARM job.

@@ -151,9 +151,9 @@ message RecordRequest {
     LIST = 3;
   }
 
-  Action action = 1;
+  optional Action action = 1;
   Record record = 2;
-  uint64 expected_generation = 3;
+  optional uint64 expected_generation = 3;
   string zone = 4;
   bytes cursor = 5;
   uint32 limit = 6;
@@ -173,9 +173,9 @@ message ZoneRequest {
     LIST = 3;
   }
 
-  Action action = 1;
+  optional Action action = 1;
   Zone zone = 2;
-  uint64 expected_generation = 3;
+  optional uint64 expected_generation = 3;
   bytes cursor = 4;
   uint32 limit = 5;
 }
@@ -257,6 +257,7 @@ message StorageRequest {
 
   Action action = 1;
   string path = 2;
+  optional uint64 expected_generation = 3;
 }
 
 message StorageResponse {
@@ -273,7 +274,7 @@ message LogRequest {
     TAIL = 1;
   }
 
-  Action action = 1;
+  optional Action action = 1;
   string level = 2;
   uint32 limit = 3;
 }

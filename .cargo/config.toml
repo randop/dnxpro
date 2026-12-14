@@ -4,7 +4,5 @@
 # pinned io-uring version (=0.7.17).
 [target.armv7-unknown-linux-musleabihf]
 linker = "armv7l-linux-musleabihf-gcc"
-rustflags = ["-C", "target-feature=+crt-static", "--cfg", "io_uring_skip_arch_check"]
-
-[alias]
-arm-release = "build --release --target armv7-unknown-linux-musleabihf"
+rustflags = ["-C", "target-feature=+crt-static"]
+# Only scripts/arm-release.sh supplies the bypass, after the mandatory gate.

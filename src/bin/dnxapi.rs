@@ -3,8 +3,6 @@
 //! The HTTP edge is optional and runs in its own process. It translates REST
 //! requests into control-protocol requests and never opens storage.
 
-use std::sync::Arc;
-
 use dnxpro::api::{self, Invocation};
 
 fn main() {
@@ -44,28 +42,14 @@ fn serve(config: api::ApiConfig) -> Result<(), String> {
         .enable_all()
         .build()
         .map_err(|error| format!("starting tokio runtime: {error}"))?;
-    runtime
+    // Control calls also run on Tokio’s blocking pool.
+    let result = runtime
         .block_on(async move {
             let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+            use tokio::signal::unix::{signal, SignalKind};
+            let mut terminate = signal(SignalKind::terminate())?;
+            let mut interrupt = signal(SignalKind::interrupt())?;
             let signal_task = tokio::spawn(async move {
-                let mut terminate =
-                    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                    {
-                        Ok(signal) => signal,
-                        Err(error) => {
-                            eprintln!("dnxapi: installing SIGTERM handler: {error}");
-                            return;
-                        }
-                    };
-                let mut interrupt =
-                    match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())
-                    {
-                        Ok(signal) => signal,
-                        Err(error) => {
-                            eprintln!("dnxapi: installing SIGINT handler: {error}");
-                            return;
-                        }
-                    };
                 tokio::select! {
                     _ = terminate.recv() => {}
                     _ = interrupt.recv() => {}
@@ -76,11 +60,7 @@ fn serve(config: api::ApiConfig) -> Result<(), String> {
             signal_task.abort();
             result
         })
-        .map_err(|error| error.to_string())
+        .map_err(|error| error.to_string());
+    runtime.shutdown_timeout(std::time::Duration::from_secs(1));
+    result
 }
-
-// Keep the runtime handle type explicit for readers; no extra threads are
-// created beyond the two tokio workers and hyper's task pool.
-const _: fn() = || {
-    let _ = Arc::new(());
-};

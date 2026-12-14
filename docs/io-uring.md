@@ -19,12 +19,12 @@ opcode. Tier selection:
 
 The probe also reports `IORING_FEAT_NODROP` (no-drop completions). The
 `io_uring` crate has no prebuilt ARMv7 bindings (64-bit targets only), so
-the ARM build passes `--cfg io_uring_skip_arch_check` (`.cargo/config.toml`)
+the ARM build passes `--cfg io_uring_skip_arch_check` (`scripts/arm-release.sh`)
 **gated** by `scripts/check-io-uring-abi.sh`, which verifies the pinned
 version and compares C-header and crate-binding layouts (sizes and
 non-padding field offsets of `io_uring_sqe`, `io_uring_cqe`,
 `io_uring_params`, `__kernel_timespec`). Re-run it on every crate bump and
-update its version guard. `cargo check --target armv7-unknown-linux-musleabihf`
+update its version guard. `scripts/arm-release.sh check --target armv7-unknown-linux-musleabihf`
 passes with this cfg on the pinned version.
 
 ## Ring-backed paths (implemented)
@@ -32,7 +32,8 @@ passes with this cfg on the pinned version.
 - **UDP listeners (`src/io/udp.rs`):** one ring per socket. Each receive
   slot owns its `msghdr`, iovec, address buffer and packet buffer; slots are
   submitted as single-shot `RECVMSG` and re-armed on completion. Worker
-  replies travel over a channel plus an `eventfd` armed with a ring `READ`,
+  replies travel over a bounded channel plus an `eventfd` armed with `POLL_ADD`
+  and consumed synchronously on readiness,
   so the reactor sleeps in `io_uring_enter` with no polling or timers.
   Sends are `SENDMSG` from heap descriptors reclaimed only when their CQE is
   reaped. Shutdown submits `ASYNC_CANCEL` for in-flight operations and
@@ -72,7 +73,8 @@ with `#![allow(unsafe_code)]` and a `// SAFETY:` comment per block:
 
 | Module | Why |
 |---|---|
-| `src/io/udp.rs` | Ring submission (`SubmissionQueue::push`), pointer stability of in-flight `msghdr` descriptors, `Box::from_raw` slot reclamation on CQE, `sockaddr_storage` → `SocketAddr` conversion, eventfd creation/write. |
+| `src/io/ring.rs` | `statfs` with initialized output and a NUL-terminated path; `poll` on a live descriptor array; nonblocking Unix `socket`/`connect` with owned fd and bounded address. |
+| `src/io/udp.rs` | Ring submission (`SubmissionQueue::push`), pointer stability of in-flight `msghdr` descriptors, `Box::from_raw` slot reclamation on CQE, `sockaddr_storage` → `SocketAddr` conversion, eventfd creation/read/write. |
 | `src/io/socket.rs` | Fixed-layout `sockaddr_in`/`sockaddr_in6` writes for bind, `setsockopt` for `IPV6_V6ONLY`/`SO_REUSEADDR`/`SO_RCVBUF`, fd ownership transfer into `OwnedFd`/`UdpSocket`/`TcpListener`. |
 | `src/io/peer.rs` | One `getsockopt(SOL_SOCKET, SO_PEERCRED)` call with POD output. |
 

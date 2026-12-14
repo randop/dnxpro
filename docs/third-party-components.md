@@ -18,7 +18,7 @@ available; the table below is the SBOM input.
 | `serde-json-core` | 0.7.x | `src/api`, feature `api-json` | JSON parse/serialize at the HTTP edge (rust-embedded-community `serde-json-core`). Typed DTOs only; no dynamic `Value`. |
 | `serde` | 1.x | config (`toml`), JSON DTO traits | Derive for TOML config and `serde-json-core` DTOs. Never used for storage/control persistence (binary Buffa). |
 | `toml` | 0.9.x | `src/core` config | Configuration format (TOML only; no JSON config). |
-| `coordinode-lsm-tree` | 8.1.1 (git `708fe5fd`, pinned) | `src/storage`, `dnxpro` only | **Critical storage engine** (decision D-20): LSM over `IoUringRawFs` (raw `io-uring` backend, `std` + `io-uring-raw` features, no `parallel`). Must not be removed or replaced without a superseding decision record. |
+| `coordinode-lsm-tree` | 8.1.1 (MSRV 1.99; git `708fe5fd`, pinned) | `src/storage`, `dnxpro` only | **Critical storage engine** (decision D-20): LSM over `IoUringRawFs` (raw `io-uring` backend, `std` + `io-uring-raw` features, no `parallel`). Must not be removed or replaced without a superseding decision record. |
 | `crc32c` | 0.6.x | `src/storage` | Backup snapshot payload integrity. |
 | `getrandom` | 0.3.x | core/api | Random txids, ports, token secrets/salts. |
 | `sha2` + `subtle` | 0.10.x / 2.x | `src/api` | Salted token hashing, constant-time comparison. |

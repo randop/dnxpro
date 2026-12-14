@@ -39,7 +39,7 @@ fn commit_survives_reopen_and_generation_advances() {
         .put_record(rrset("www.example.lan", [192, 0, 2, 1]), None)
         .expect("put");
     assert_eq!(dataset.generation, 1);
-    drop(store);
+    store.shutdown().expect("shutdown");
 
     let reopened = Store::open(options(dir.path())).expect("reopen").store;
     assert_eq!(reopened.generation(), 1);
@@ -63,7 +63,7 @@ fn lsm_directory_contains_engine_files_not_snapshots() {
         .expect("put 2");
     assert_eq!(store.generation(), 2);
     let store_dir = store.directory().to_path_buf();
-    drop(store);
+    store.shutdown().expect("shutdown");
 
     let entries: Vec<String> = std::fs::read_dir(&store_dir)
         .expect("read store dir")
@@ -154,7 +154,7 @@ fn zone_and_record_listing_round_trip() {
         .put_record(rrset("other.place", [192, 0, 2, 2]), None)
         .expect("r2");
 
-    let (zones, _next) = store.list_zones(10).expect("zones");
+    let (zones, _next) = store.list_zones(None, 10).expect("zones");
     assert_eq!(zones.len(), 1);
     assert_eq!(zones[0].apex, "example.lan");
 

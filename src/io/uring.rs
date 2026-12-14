@@ -5,8 +5,7 @@
 //! [`io_uring::Submitter::register_probe`], then records every advertised
 //! opcode. Tier selection follows the plan: the baseline tier is sufficient
 //! for the data plane, and the optimized tier is an opt-in improvement. A
-//! missing baseline opcode is a startup failure when `require_io_uring` is
-//! configured, and a labelled fallback otherwise.
+//! missing baseline opcode always prevents daemon startup.
 
 use io_uring::opcode;
 use io_uring::{IoUring, Probe};

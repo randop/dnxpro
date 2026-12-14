@@ -12,8 +12,8 @@
 //! into the shared snapshot slot *before* replying, so lock-free readers
 //! (`Store::dataset`) observe the new generation without a queue hop.
 //! Dropping the last `Store` handle disconnects the queue; the worker
-//! then drops the engine (closing the tree) and exits, and `Store`'s
-//! `Drop` joins it — a reopen of the same directory cannot race the
+//! then closes the engine and exits. Explicit
+//! `Store::shutdown` joins it — a reopen of the same directory cannot race the
 //! engine's directory lock.
 
 use std::path::PathBuf;
@@ -72,27 +72,20 @@ pub(crate) enum Job {
     },
 }
 
-/// Spawn the storage worker. Returns the job sender, the thread handle,
-/// and the startup-report receiver (exactly one report is sent).
-#[expect(
-    clippy::expect_used,
-    reason = "failing to spawn the storage worker is fatal at startup"
-)]
-pub(crate) fn spawn(
-    options: StoreOptions,
-    shared: Arc<SharedState>,
-) -> (
+type Worker = (
     SyncSender<Job>,
     JoinHandle<()>,
     Receiver<Result<StartupReport, StoreError>>,
-) {
+);
+/// Spawn the storage worker. Returns the job sender, the thread handle,
+/// and the startup-report receiver (exactly one report is sent).
+pub(crate) fn spawn(options: StoreOptions, shared: Arc<SharedState>) -> std::io::Result<Worker> {
     let (job_tx, job_rx) = sync_channel(QUEUE_CAPACITY);
     let (report_tx, report_rx) = channel();
     let handle = std::thread::Builder::new()
         .name("dnxpro-storage".to_owned())
-        .spawn(move || run(options, shared, job_rx, report_tx))
-        .expect("spawning the storage worker thread");
-    (job_tx, handle, report_rx)
+        .spawn(move || run(options, shared, job_rx, report_tx))?;
+    Ok((job_tx, handle, report_rx))
 }
 
 fn run(
@@ -116,6 +109,7 @@ fn run(
     while let Ok(job) = jobs.recv() {
         execute(&mut engine, &shared, job);
     }
+    engine.shutdown();
     // Queue disconnected (last Store handle dropped): engine drops here,
     // closing the tree and releasing its directory lock.
 }
@@ -127,7 +121,7 @@ fn execute(engine: &mut Engine, shared: &SharedState, job: Job) {
             expected_generation,
             reply,
         } => {
-            let result = engine.commit_mutation(expected_generation, mutation);
+            let result = engine.commit_mutation(shared, expected_generation, mutation);
             if let Ok(dataset) = &result {
                 shared.publish(Arc::clone(dataset), engine.snapshot_bytes());
             }
@@ -165,7 +159,7 @@ fn execute(engine: &mut Engine, shared: &SharedState, job: Job) {
             expected_generation,
             reply,
         } => {
-            let result = engine.import(&path, expected_generation);
+            let result = engine.import(shared, &path, expected_generation);
             if let Ok(dataset) = &result {
                 shared.publish(Arc::clone(dataset), engine.snapshot_bytes());
             }

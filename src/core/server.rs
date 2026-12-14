@@ -124,12 +124,12 @@ impl Drop for Permit {
 
 /// Client ACL.
 #[derive(Debug)]
-struct Acl {
+pub(super) struct Acl {
     allow: Vec<IpNet>,
 }
 
 impl Acl {
-    fn new(config: &Config) -> Result<Self, ServerError> {
+    pub(super) fn new(config: &Config) -> Result<Self, ServerError> {
         let mut allow = Vec::with_capacity(config.acl.allow.len());
         for text in &config.acl.allow {
             allow
@@ -145,7 +145,7 @@ impl Acl {
         Ok(Self { allow })
     }
 
-    fn allows(&self, address: std::net::IpAddr) -> bool {
+    pub(super) fn allows(&self, address: std::net::IpAddr) -> bool {
         self.allow.iter().any(|network| network.contains(address))
     }
 }
@@ -211,15 +211,16 @@ fn worker_loop(receiver: &Mutex<Receiver<Job>>, pipeline: &Pipeline) {
 }
 
 struct UdpDispatcher {
+    pipeline: Arc<Pipeline>,
     sender: SyncSender<Job>,
     admission: Arc<Admission>,
-    acl: Arc<Acl>,
+
     metrics: Arc<Metrics>,
 }
 
 impl Dispatcher for UdpDispatcher {
     fn dispatch(&self, request: &[u8], peer: SocketAddr, reply: Reply) {
-        if !self.acl.allows(peer.ip()) {
+        if !self.pipeline.allows(peer.ip()) {
             self.metrics.acl_denied();
             return;
         }
@@ -248,13 +249,13 @@ impl Dispatcher for UdpDispatcher {
 struct DnsTcpHandler {
     pipeline: Arc<Pipeline>,
     admission: Arc<Admission>,
-    acl: Arc<Acl>,
+
     metrics: Arc<Metrics>,
 }
 
 impl TcpHandler for DnsTcpHandler {
     fn handle(&self, request: &[u8], peer: SocketAddr) -> Option<Vec<u8>> {
-        if !self.acl.allows(peer.ip()) {
+        if !self.pipeline.allows(peer.ip()) {
             self.metrics.acl_denied();
             return None;
         }
@@ -268,7 +269,7 @@ impl TcpHandler for DnsTcpHandler {
 
 /// Minimal REFUSED header for shed and over-limit queries.
 fn refused_response(request: &[u8]) -> Option<Vec<u8>> {
-    if request.len() < 12 {
+    if request.len() < 12 || request[2] & 0x80 != 0 {
         return None;
     }
     let mut response = request[..12].to_vec();
@@ -377,7 +378,6 @@ impl Server {
         );
         let metrics = pipeline.metrics();
         let admission = Admission::new(config.server.max_inflight as usize);
-        let acl = Arc::new(Acl::new(&config)?);
 
         let worker_count = config.server.workers.clamp(1, 64) as usize;
         let workers = WorkerPool::start(
@@ -389,17 +389,49 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let reloaded = Arc::new(AtomicBool::new(false));
 
-        let mut udp_wakers = Vec::with_capacity(udp_sockets.len());
-        let mut udp_threads = Vec::with_capacity(udp_sockets.len());
+        struct Startup {
+            stop: Arc<AtomicBool>,
+            wakers: Vec<Waker>,
+            udp: Vec<JoinHandle<io::Result<()>>>,
+            tcp: Vec<JoinHandle<io::Result<u64>>>,
+            workers: Option<WorkerPool>,
+        }
+        impl Drop for Startup {
+            fn drop(&mut self) {
+                if let Some(pool) = self.workers.take() {
+                    self.stop.store(true, Ordering::SeqCst);
+                    for w in &self.wakers {
+                        w.stop()
+                    }
+                    for h in self.udp.drain(..) {
+                        let _ = h.join();
+                    }
+                    for h in self.tcp.drain(..) {
+                        let _ = h.join();
+                    }
+                    pool.shutdown();
+                }
+            }
+        }
+        let mut guard = Startup {
+            stop: stop.clone(),
+            wakers: vec![],
+            udp: vec![],
+            tcp: vec![],
+            workers: Some(workers),
+        };
         for socket in udp_sockets {
             let dispatcher = Arc::new(UdpDispatcher {
-                sender: workers
+                sender: guard
+                    .workers
+                    .as_ref()
+                    .expect("startup pool")
                     .sender
                     .as_ref()
                     .expect("worker sender exists until shutdown")
                     .clone(),
                 admission: Arc::clone(&admission),
-                acl: Arc::clone(&acl),
+                pipeline: Arc::clone(&pipeline),
                 metrics: Arc::clone(&metrics),
             });
             let (reactor, waker) =
@@ -407,14 +439,14 @@ impl Server {
             let handle = std::thread::Builder::new()
                 .name("dnxpro-udp".to_owned())
                 .spawn(move || reactor.run())?;
-            udp_wakers.push(waker);
-            udp_threads.push(handle);
+            guard.wakers.push(waker);
+            guard.udp.push(handle);
         }
 
         let tcp_handler: Arc<dyn TcpHandler> = Arc::new(DnsTcpHandler {
             pipeline: Arc::clone(&pipeline),
             admission: Arc::clone(&admission),
-            acl,
+
             metrics: Arc::clone(&metrics),
         });
         let tcp_options = TcpOptions {
@@ -422,7 +454,7 @@ impl Server {
             io_timeout: Duration::from_secs(5),
             idle_timeout: Duration::from_secs(config.server.tcp_idle_seconds.max(1)),
         };
-        let mut tcp_threads = Vec::with_capacity(tcp_listeners.len());
+
         for listener in tcp_listeners {
             let handler = Arc::clone(&tcp_handler);
             let options = tcp_options.clone();
@@ -430,7 +462,7 @@ impl Server {
             let handle = std::thread::Builder::new()
                 .name("dnxpro-tcp-accept".to_owned())
                 .spawn(move || tcp::run(listener, handler, options, stopped))?;
-            tcp_threads.push(handle);
+            guard.tcp.push(handle);
         }
 
         let context = Arc::new(ControlContext::new(
@@ -463,10 +495,10 @@ impl Server {
             admission,
             stop,
             reloaded,
-            udp_wakers,
-            udp_threads,
-            tcp_threads,
-            workers,
+            udp_wakers: std::mem::take(&mut guard.wakers),
+            udp_threads: std::mem::take(&mut guard.udp),
+            tcp_threads: std::mem::take(&mut guard.tcp),
+            workers: guard.workers.take().expect("transfer startup pool"),
             control: Some(control),
             udp_addresses,
             tcp_addresses,
@@ -474,6 +506,10 @@ impl Server {
         })
     }
 
+    pub fn listener_exited(&self) -> bool {
+        self.tcp_threads.iter().any(JoinHandle::is_finished)
+            || self.udp_threads.iter().any(JoinHandle::is_finished)
+    }
     /// Flag shared with signal handlers and the control plane.
     #[must_use]
     pub fn stop_flag(&self) -> Arc<AtomicBool> {
@@ -586,6 +622,11 @@ impl Server {
         }
         // Workers finish their current bounded query before exiting.
         self.workers.shutdown();
+        if let Ok(store) = Arc::try_unwrap(self.store) {
+            if let Err(error) = store.shutdown() {
+                first_error.get_or_insert(error);
+            }
+        }
         log::info!(
             "dnxpro stopped: {} total queries, {} forwarded",
             self.metrics
@@ -659,7 +700,7 @@ hosts_files = ["{}"]
 
     #[test]
     fn udp_and_tcp_answer_local_hosts() {
-        if uring::probe().is_err() {
+        if !uring::probe().is_ok_and(|caps| caps.tier.is_some()) {
             return;
         }
         let dir = tempfile::tempdir().expect("tempdir");

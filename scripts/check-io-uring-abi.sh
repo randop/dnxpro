@@ -3,7 +3,7 @@
 #
 # The crate (=0.7.17, pinned) ships prebuilt bindings only for 64-bit
 # targets and refuses 32-bit ARM at compile time. The sanctioned workaround
-# is --cfg io_uring_skip_arch_check (.cargo/config.toml), which makes the
+# is --cfg io_uring_skip_arch_check (scripts/arm-release.sh), which makes the
 # crate use its x86_64 kernel-ABI definitions. That is only sound if those
 # layouts are identical on ARMv7. This script proves it for the pinned
 # version:
@@ -33,8 +33,7 @@ grep -q "io-uring = { version = \"=${PINNED_VERSION}\"" Cargo.toml \
 grep -A1 'name = "io-uring"' Cargo.lock | grep -q "version = \"${PINNED_VERSION}\"" \
     || fail "Cargo.lock does not resolve io-uring ${PINNED_VERSION}; run cargo update -p io-uring"
 
-WORK_DIR="${TMPDIR:-/tmp}/dnxpro-abi-check.$$"
-mkdir -p "${WORK_DIR}"
+WORK_DIR=$(mktemp -d "${TMPDIR:-/tmp}/dnxpro-abi-check.XXXXXX")
 trap 'rm -rf "${WORK_DIR}"' EXIT INT TERM
 
 cat > "${WORK_DIR}/probe.c" <<'EOF'
@@ -42,6 +41,7 @@ cat > "${WORK_DIR}/probe.c" <<'EOF'
 #include <stdio.h>
 #include <sys/syscall.h>
 #include <linux/io_uring.h>
+#include <linux/time_types.h>
 
 /* Sizes that must not depend on pointer width. */
 _Static_assert(sizeof(struct io_uring_sqe) == 64, "sqe size");
