@@ -50,7 +50,7 @@ against a fresh (or the same, engine-owned) data directory and run
 ## API returns 503 / 401 / 403
 
 - 503: the control socket (`server.control_socket`, tmpfs) is unreachable;
-  check `dnxpro` is running and the socket directory permissions.
+  check `dnxpro` is running and the socket permissions.
 - 401: missing/invalid bearer token. Re-issue with
   `dnxapi token create --name <n> --scope read|admin` (mode-0600 file).
 - 403: token scope too low for mutations, or the API process identity is
@@ -60,5 +60,5 @@ against a fresh (or the same, engine-owned) data directory and run
 
 Restore the previous image per the board's recovery procedure
 (`docs/nand-layout-migration.md`), or re-enable the vendor resolver service
-and stop `S40dnxpro`. The LSM data directory can be kept or removed;
+and stop `S51dnxpro`. The LSM data directory can be kept or removed;
 dnxpro modifies it only through the engine's commit path.

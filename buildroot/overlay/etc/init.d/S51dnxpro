@@ -1,16 +1,15 @@
 #!/bin/sh
-# S40dnxpro — start the DNS daemon after the persistent volume is mounted.
+# S51dnxpro — start the DNS daemon after the persistent volume is mounted.
 # The control socket and runtime files live on tmpfs (/run), never on UBIFS.
 
 DAEMON=/usr/sbin/dnxpro
-CONFIG=/etc/dnxpro/dnxpro.toml
-PIDFILE=/run/dnxpro/dnxpro.pid
-SOCKET=/run/dnxpro/dnxpro.sock
+CONFIG=/etc/dnxpro.toml
+PIDFILE=/run/dnxpro.pid
+SOCKET=/run/dnxpro.sock
 
 start() {
     [ -x "$DAEMON" ] || { echo "dnxpro: $DAEMON missing"; return 1; }
-    mkdir -p "$(dirname "$PIDFILE")" /userdata/dnxpro
-    chmod 0750 "$(dirname "$PIDFILE")" 2>/dev/null || true
+    mkdir -p /var/lib/dnxpro
     if [ -e "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
         echo "dnxpro: already running"; return 0
     fi

@@ -563,7 +563,7 @@ fn current_uid() -> Option<u32> {
 // ---------------------------------------------------------------------------
 
 /// Default token file.
-pub const DEFAULT_TOKEN_FILE: &str = "/etc/dnxpro/api-tokens";
+pub const DEFAULT_TOKEN_FILE: &str = "/etc/dnxapi.tokens";
 
 /// Run `dnxapi token ...`, returning a process exit code.
 #[must_use]

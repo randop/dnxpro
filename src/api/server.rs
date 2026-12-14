@@ -52,9 +52,9 @@ use crate::proto::control::{
 /// Default bind address.
 pub const DEFAULT_LISTEN: &str = "127.0.0.1:8080";
 /// Default control socket.
-pub const DEFAULT_CONTROL_SOCKET: &str = "/run/dnxpro/dnxpro.sock";
+pub const DEFAULT_CONTROL_SOCKET: &str = "/run/dnxpro.sock";
 /// Default token file.
-pub const DEFAULT_TOKENS: &str = "/etc/dnxpro/api-tokens";
+pub const DEFAULT_TOKENS: &str = "/etc/dnxapi.tokens";
 /// Hard connection cap.
 pub const MAX_CONNECTIONS: usize = 16;
 /// Per-request body cap (bytes).

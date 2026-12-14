@@ -198,7 +198,7 @@ impl ControlServer {
             identity: (m.dev(), m.ino()),
         };
         listener.set_nonblocking(true)?;
-        // 0660: owner and group can connect; the directory restricts others.
+        // 0660: only the owner and group can connect.
         {
             use std::os::unix::fs::PermissionsExt;
             let permissions = std::fs::Permissions::from_mode(0o660);

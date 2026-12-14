@@ -1,10 +1,10 @@
 # dnxpro sample configuration for the target image.
 # Private/loopback ACL by default: never an open resolver.
-# Edit upstreams, then validate with: dnxpro --config /etc/dnxpro/dnxpro.toml --check
+# Edit upstreams, then validate with: dnxpro --config /etc/dnxpro.toml --check
 
 [server]
 listen = ["0.0.0.0:53", "[::]:53"]
-control_socket = "/run/dnxpro/dnxpro.sock"
+control_socket = "/run/dnxpro.sock"
 max_inflight = 64
 udp_recv_slots = 8
 tcp_max_conns = 32
@@ -38,7 +38,7 @@ name = "router.lan"
 addr = ["192.168.1.1"]
 
 [storage]
-path = "/userdata/dnxpro"
+path = "/var/lib/dnxpro"
 require_io_uring = true
 
 [storage.commit]

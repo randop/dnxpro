@@ -26,18 +26,19 @@ loopback. Even with `--allow-remote`, dnxapi refuses non-loopback listeners.
 ## Overlay (`buildroot/overlay/`)
 
 ```text
-etc/dnxpro/dnxpro.toml        sample configuration (loopback/private ACL defaults)
-etc/init.d/S40dnxpro          starts the daemon after persist is mounted; waits for ready
-etc/init.d/S41dnxapi          starts the REST edge (disabled unless tokens exist)
+etc/dnxpro.toml               sample configuration (loopback/private ACL defaults)
+etc/init.d/S51dnxpro          starts the daemon after persist is mounted; waits for ready
+etc/init.d/S52dnxapi          starts the REST edge (disabled unless tokens exist)
 ```
 
 Deploy the overlay through the SDK's supported rootfs-overlay mechanism;
 never hand-edit generated output directories. Service accounts
 (`dnxpro`, `dnxapi`, `dnxadmin`, `dnxread`) are created by the image's
-user/group table; the init scripts assume `dnxpro` exists and `/run/dnxpro`
-is tmpfs. The control socket, logs and any runtime files live under `/run`
-or `/tmp` — never on UBIFS. Durable data lives under the configured
-`storage.path` on the persistent UBIFS volume.
+user/group table; the init scripts assume `dnxpro` exists. The control
+socket (`/run/dnxpro.sock`), pidfiles (`/run/dnxpro.pid`,
+`/run/dnxapi.pid`), logs and any other runtime files live directly under
+`/run` or `/tmp` — never on UBIFS. Durable data lives under the configured
+`storage.path` (`/var/lib/dnxpro` by default) on the persistent UBIFS volume.
 
 ## Kernel requirements (verify on the exact image)
 

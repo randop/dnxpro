@@ -1,12 +1,12 @@
 #!/bin/sh
-# S41dnxapi — start the HTTP REST edge after dnxpro is ready.
+# S52dnxapi — start the HTTP REST edge after dnxpro is ready.
 # Disabled by default: only starts when a token file exists. Restarts
 # independently of the daemon.
 
 DAEMON=/usr/sbin/dnxapi
-PIDFILE=/run/dnxpro/dnxapi.pid
-TOKENS=/etc/dnxpro/api-tokens
-SOCKET=/run/dnxpro/dnxpro.sock
+PIDFILE=/run/dnxapi.pid
+TOKENS=/etc/dnxapi.tokens
+SOCKET=/run/dnxpro.sock
 
 enabled() {
     [ -x "$DAEMON" ] && [ -f "$TOKENS" ]
@@ -23,7 +23,6 @@ start() {
         sleep 0.2 2>/dev/null || sleep 1
         i=$((i + 1))
     done
-    mkdir -p "$(dirname "$PIDFILE")"
     if [ -e "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
         echo "dnxapi: already running"; return 0
     fi

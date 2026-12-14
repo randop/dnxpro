@@ -320,7 +320,7 @@ Forbidden: any tokio runtime or other async runtime (`async-std`, `smol`, `mio`)
    |  (DNS server)    |<---------------|  REST -> ctl   |        |  CLI -> ctl   |
    |                  |    unix socket |  client        |        |  client       |
    |  net ring        |<-------------------------------------------+             |
-   |  storage ring    |    /run/dnxpro/dnxpro.sock (binary protobuf)
+   |  storage ring    |    /run/dnxpro.sock (binary protobuf)
    +---+----------+---+
        |          |
        |          +--> upstream resolvers (UDP/TCP, io_uring)
@@ -534,7 +534,7 @@ dnxpro/
 │   └── check-static-arm.sh       # ELF32 ARM, no INTERP/NEEDED, binary-size record
 ├── buildroot/
 │   ├── overlay/
-│   └── init.d/                 # S40dnxpro, S41dnxapi
+│   └── init.d/                 # S51dnxpro, S52dnxapi
 └── docs/
     ├── architecture.md
     ├── io-uring.md
@@ -589,7 +589,7 @@ At startup `probe.rs` calls `Submitter::register_probe` (`io_uring::register::Pr
 
 ### 7.5 Unix control socket
 
-- Path default `/run/dnxpro/dnxpro.sock` (tmpfs; **never** on UBIFS), `SOCK_STREAM`, mode `0660`, owner `dnxpro`, group `dnxadmin`. Directory mode `0750`.
+- Path default `/run/dnxpro.sock` (tmpfs; **never** on UBIFS), `SOCK_STREAM`, mode `0660`, owner `dnxpro`, group `dnxadmin`.
 - Server: `ACCEPT` multi-armed (single-shot in Tier A), `RECVMSG`/`SENDMSG` for frames. `SO_PEERCRED` is read once per accepted connection (permitted setup syscall, §3.3) and recorded for authorization and audit.
 - **Framing:** `u32` big-endian length (max 64 KiB request, 256 KiB response; rejected before allocation), followed by a Buffa message. One request → one response, except cursor-paginated lists (§11.3) and optional event subscription (later).
 - Limits: max 8 simultaneous control connections, idle timeout 30 s, request timeout 5 s, one in-flight request per connection.
@@ -1203,13 +1203,13 @@ No TLS in v1. Supported deployments: loopback + SSH tunnel/VPN, LAN-only with be
 
 ### 13.1 Format and layering
 
-`/etc/dnxpro/dnxpro.toml` (read-only rootfs is fine; no config writes by the daemon). Optional include directory `/etc/dnxpro/conf.d/*.toml`. Dynamic state (local records, runtime rules, large sets) lives in the database. Config rules (`source = "config"`) are immutable via control/API. Validation is strict: unknown keys are errors; every required limit that cannot be enforced fails startup.
+`/etc/dnxpro.toml` (read-only rootfs is fine; no config writes by the daemon). Optional include directory `/etc/dnxpro.d/*.toml`. Dynamic state (local records, runtime rules, large sets) lives in the database. Config rules (`source = "config"`) are immutable via control/API. Validation is strict: unknown keys are errors; every required limit that cannot be enforced fails startup.
 
 ```toml
 [server]
 listen = ["0.0.0.0:53", "[::]:53"]      # udp+tcp
 user = "dnxpro"
-control_socket = "/run/dnxpro/dnxpro.sock"
+control_socket = "/run/dnxpro.sock"
 max_inflight = 64
 udp_recv_slots = 8
 tcp_max_conns = 32
@@ -1258,7 +1258,7 @@ action = "bogus_to_nxdomain"
 cidr_list = ["203.0.113.7/32"]
 
 [storage]
-path = "/userdata/dnxpro/lsm"
+path = "/var/lib/dnxpro"
 filesystem_backend = "io-uring-raw"
 require_io_uring = true
 
@@ -1352,7 +1352,7 @@ SPI NAND MTD
             |
             +-- /oem
             +-- /userdata
-                +-- /userdata/dnxpro/
+                +-- /var/lib/dnxpro/
                     +-- lsm/        (engine files only; no wal/, no logs)
 ```
 
@@ -1408,8 +1408,8 @@ The target is **`armv7-unknown-linux-musleabihf`**, statically linked (musl), se
 
 ### 15.3 Services and privilege
 
-- `S40dnxpro`: starts after UBIFS `persist` is mounted and `/oem`,`/userdata` compatibility mounts exist; waits for `ready`.
-- `S41dnxapi`: starts after `dnxpro` reports ready; restarts independently; disabled by default in minimal images.
+- `S51dnxpro`: starts after UBIFS `persist` is mounted and `/oem`,`/userdata` compatibility mounts exist; waits for `ready`.
+- `S52dnxapi`: starts after `dnxpro` reports ready; restarts independently; disabled by default in minimal images.
 - Users/groups: `dnxpro` (daemon), `dnxapi` (API service account), `dnxadmin` (control admin), `dnxread` (read-only).
 - Supervisor policy: restart on non-zero exit with back-off; a crash loop beyond N restarts leaves the system on a documented safe state (e.g., fall back to the vendor resolver or a static forwarder config) rather than flapping.
 - Hardening: drop to unprivileged user after binding; `no_new_privs`; seccomp allowlist enabled in production once the Phase 2 syscall profile is stable; resource limits (`RLIMIT_NOFILE`, `RLIMIT_AS` sanity cap).

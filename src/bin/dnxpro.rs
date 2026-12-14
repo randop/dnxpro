@@ -13,7 +13,7 @@ use std::time::Duration;
 use dnxpro::core::config::Config;
 use dnxpro::core::server::{Server, ServerError};
 
-const DEFAULT_CONFIG: &str = "/etc/dnxpro/dnxpro.toml";
+const DEFAULT_CONFIG: &str = "/etc/dnxpro.toml";
 
 struct StderrLogger;
 

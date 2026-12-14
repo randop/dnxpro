@@ -502,7 +502,8 @@ fn read_config(path: &Path, left: &mut usize) -> Result<String, ConfigError> {
     Ok(text)
 }
 impl Config {
-    /// Load a TOML file and merge `conf.d/*.toml` from its directory.
+    /// Load a TOML file and merge `<stem>.d/*.toml` from its directory
+    /// (for the default `/etc/dnxpro.toml` that is `/etc/dnxpro.d/*.toml`).
     ///
     /// # Errors
     /// Returns [`ConfigError`] on I/O, syntax or validation failure.
@@ -511,8 +512,7 @@ impl Config {
         let mut left = MAX_CONFIG_BYTES;
         let text = read_config(path, &mut left)?;
         let mut value: toml::Value = toml::from_str(&text)?;
-        if let Some(parent) = path.parent() {
-            let conf_dir = parent.join("conf.d");
+        if let Some(conf_dir) = include_dir(path) {
             if conf_dir.is_dir() {
                 let mut entries: Vec<PathBuf> = fs::read_dir(&conf_dir)?
                     .map(|entry| entry.map(|e| e.path()))
@@ -749,6 +749,15 @@ fn merge_values(base: &mut toml::Value, overlay: toml::Value) {
     }
 }
 
+/// Drop-in include directory for `path`: `<stem>.d` next to the file, so
+/// the default config `/etc/dnxpro.toml` merges `/etc/dnxpro.d/*.toml`
+/// instead of a shared `/etc/conf.d/`.
+fn include_dir(path: &Path) -> Option<PathBuf> {
+    let mut dir_name = path.file_stem()?.to_os_string();
+    dir_name.push(".d");
+    Some(path.parent()?.join(dir_name))
+}
+
 /// A parsed upstream endpoint (`host`, `host#port`, `ip:port`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UpstreamSpec {
@@ -845,7 +854,7 @@ fn default_listen() -> Vec<String> {
     vec!["0.0.0.0:53".to_owned(), "[::]:53".to_owned()]
 }
 fn default_control_socket() -> String {
-    "/run/dnxpro/dnxpro.sock".to_owned()
+    "/run/dnxpro.sock".to_owned()
 }
 fn default_max_inflight() -> u32 {
     64
@@ -1030,6 +1039,71 @@ path = "/tmp/dnxpro-test-store"
             .expect("validate")
             .iter()
             .any(|warning| warning.contains("deferred")));
+    }
+
+    #[test]
+    fn simplified_path_defaults() {
+        let config = Config::default();
+        assert_eq!(
+            config.server.control_socket, "/run/dnxpro.sock",
+            "default control socket"
+        );
+        assert_eq!(
+            config.storage.path, "/var/lib/dnxpro",
+            "default storage path"
+        );
+    }
+
+    #[test]
+    fn include_dir_follows_config_stem() {
+        assert_eq!(
+            include_dir(Path::new("/etc/dnxpro.toml")),
+            Some(PathBuf::from("/etc/dnxpro.d")),
+            "include dir for the default config path"
+        );
+        assert_eq!(
+            include_dir(Path::new("dnxpro.toml")),
+            Some(PathBuf::from("dnxpro.d")),
+            "include dir for a bare relative config path"
+        );
+    }
+
+    #[test]
+    fn load_merges_stem_d_includes_not_sibling_conf_d() {
+        let dir =
+            std::env::temp_dir().join(format!("dnxpro-config-include-test-{}", std::process::id()));
+        let store = dir.join("store");
+        let result = std::panic::catch_unwind(|| {
+            fs::create_dir_all(dir.join("dnxpro.d")).expect("include dir");
+            fs::create_dir_all(dir.join("conf.d")).expect("conf.d");
+            fs::create_dir_all(&store).expect("store dir");
+            fs::write(
+                dir.join("dnxpro.toml"),
+                format!(
+                    "[server]\nlisten = [\"127.0.0.1:0\"]\nmax_inflight = 1\n\
+                     [storage]\npath = \"{}\"\n",
+                    store.display()
+                ),
+            )
+            .expect("base config");
+            fs::write(
+                dir.join("dnxpro.d").join("extra.toml"),
+                "[server]\nmax_inflight = 7\n",
+            )
+            .expect("include config");
+            fs::write(
+                dir.join("conf.d").join("ignored.toml"),
+                "[server]\nmax_inflight = 9\n",
+            )
+            .expect("conf.d config");
+            Config::load(dir.join("dnxpro.toml")).expect("config load")
+        });
+        fs::remove_dir_all(&dir).expect("cleanup include test dir");
+        let config = result.expect("include merge test");
+        assert_eq!(
+            config.server.max_inflight, 7,
+            "dnxpro.d/*.toml merges over the base config; sibling conf.d is ignored"
+        );
     }
 
     #[test]

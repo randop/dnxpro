@@ -37,7 +37,7 @@ api     -> io, proto, hyper (HTTP edge only)
   no raw put.
 - **`src/core`** — the DNS service: wire codec (`codec.rs`, bounded,
   compression-pointer-loop rejection, EDNS), configuration (`config/`,
-  strict TOML schema, `conf.d/*.toml` layering), local data and the RAM
+  strict TOML schema, `<stem>.d/*.toml` layering), local data and the RAM
   admin index (`local.rs`), the forwarder (`forwarding.rs`: failover,
   strict-order, all-servers, per-domain suffixes, health demotion, random
   txid/source port, reply validation, TC-to-TCP fallback), the resolution
@@ -100,7 +100,7 @@ api     -> io, proto, hyper (HTTP edge only)
 
 <!-- coderabbit-ai-generated-section:v1:4e47bb888103ee5e81f9d9db78d2b76d65e9999900f088e1ef18609b9a7e6e8e -->
 
-`/etc/dnxpro/dnxpro.toml` plus an optional sibling `conf.d/*.toml` merge
+`/etc/dnxpro.toml` plus an optional sibling `/etc/dnxpro.d/*.toml` merge
 directory. Validation is strict (unknown keys are errors; unenforceable
 limits fail startup). The default ACL admits private/loopback ranges only;
 an empty `acl.allow` refuses to start. Reload (SIGHUP or the control

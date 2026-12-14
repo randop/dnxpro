@@ -18,7 +18,7 @@ use crate::proto::control::{
 };
 
 /// Default control socket path.
-pub const DEFAULT_SOCKET: &str = "/run/dnxpro/dnxpro.sock";
+pub const DEFAULT_SOCKET: &str = "/run/dnxpro.sock";
 
 /// Exit code for a usage error.
 pub const EXIT_USAGE: i32 = 1;
