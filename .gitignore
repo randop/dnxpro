@@ -1,0 +1,7 @@
+/target
+/.agents/
+*.snap
+*.tmp-*
+
+__pycache__/
+*.py[cod]

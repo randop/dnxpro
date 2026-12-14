@@ -1,0 +1,731 @@
+openapi: 3.1.0
+info:
+  title: dnxpro API
+  description: >
+    REST edge over the dnxpro binary control protocol. JSON is served by
+    serde-json-core behind the api-json feature; application/x-protobuf with
+    the control-protocol message types is also accepted and produced.
+    Errors are RFC 9457 problem+json. Mutations return the new generation
+    as an ETag header ("gen-N").
+  version: 0.1.0
+servers:
+  - url: http://127.0.0.1:8080
+security:
+  - bearerAuth: []
+tags:
+  - name: diagnostics
+  - name: records
+  - name: zones
+  - name: rules
+  - name: storage
+paths:
+  /healthz:
+    get:
+      summary: Liveness (no auth, no control socket)
+      operationId: healthz
+      security: []
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+  /readyz:
+    get:
+      summary: Readiness (control socket up and daemon ready)
+      operationId: readyz
+      security: []
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ready'
+        '503':
+          $ref: '#/components/responses/Problem'
+  /api/v1/status:
+    get:
+      summary: Daemon status, io_uring tier, listeners, upstream health
+      operationId: getStatus
+      tags: [diagnostics]
+      responses:
+        '200':
+          description: Status
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Status'
+            application/x-protobuf:
+              schema:
+                $ref: '#/components/schemas/StatusResponseProto'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/stats:
+    get:
+      summary: Counters, latency histogram, RSS, open fds
+      operationId: getStats
+      tags: [diagnostics]
+      responses:
+        '200':
+          description: Stats
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Stats'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/query:
+    post:
+      summary: Diagnostic resolution through the real pipeline
+      operationId: postQuery
+      tags: [diagnostics]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/QueryRequest'
+          application/x-protobuf:
+            schema:
+              $ref: '#/components/schemas/QueryRequestProto'
+      responses:
+        '200':
+          description: Resolution result
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/QueryResponse'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/cache:
+    get:
+      summary: Admin-index statistics
+      operationId: getCache
+      tags: [diagnostics]
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Cache statistics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cache'
+        default:
+          $ref: '#/components/responses/Problem'
+    delete:
+      summary: Flush the whole admin index (admin)
+      operationId: deleteCache
+      tags: [diagnostics]
+      responses:
+        '200':
+          description: Flushed
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cache'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/cache/{name}:
+    delete:
+      summary: Flush one name from the admin index (admin)
+      operationId: deleteCacheName
+      tags: [diagnostics]
+      parameters:
+        - $ref: '#/components/parameters/Name'
+      responses:
+        '200':
+          description: Flushed
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Cache'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/zones:
+    get:
+      summary: List zones (cursor paginated)
+      operationId: listZones
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Zones
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneList'
+        default:
+          $ref: '#/components/responses/Problem'
+    post:
+      summary: Add a zone (admin, If-Match generation check)
+      operationId: addZone
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ZoneBody'
+      responses:
+        '200':
+          description: Created zone state
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ZoneList'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/zones/{name}:
+    get:
+      summary: Show one zone
+      operationId: getZone
+      parameters:
+        - $ref: '#/components/parameters/Name'
+      responses:
+        '200':
+          description: Zone
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Zone'
+        default:
+          $ref: '#/components/responses/Problem'
+    delete:
+      summary: Delete a zone (admin, If-Match generation check)
+      operationId: deleteZone
+      parameters:
+        - $ref: '#/components/parameters/Name'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Deleted
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerationBody'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/records:
+    get:
+      summary: List records, or fetch one when name and type are both given
+      operationId: listRecords
+      parameters:
+        - name: zone
+          in: query
+          schema: { type: string }
+        - name: name
+          in: query
+          schema: { type: string }
+        - name: type
+          in: query
+          schema: { type: string }
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/Limit'
+      responses:
+        '200':
+          description: Records
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordList'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/records/{name}/{type}:
+    get:
+      summary: Get one RRset
+      operationId: getRecord
+      parameters:
+        - $ref: '#/components/parameters/Name'
+        - $ref: '#/components/parameters/Type'
+      responses:
+        '200':
+          description: RRset
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Record'
+        default:
+          $ref: '#/components/responses/Problem'
+    put:
+      summary: Put one RRset (admin, If-Match generation check)
+      operationId: putRecord
+      parameters:
+        - $ref: '#/components/parameters/Name'
+        - $ref: '#/components/parameters/Type'
+        - $ref: '#/components/parameters/IfMatch'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RecordBody'
+          application/x-protobuf:
+            schema:
+              $ref: '#/components/schemas/RecordProto'
+      responses:
+        '200':
+          description: Stored RRset state
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RecordList'
+        default:
+          $ref: '#/components/responses/Problem'
+    delete:
+      summary: Delete one RRset (admin, If-Match generation check)
+      operationId: deleteRecord
+      parameters:
+        - $ref: '#/components/parameters/Name'
+        - $ref: '#/components/parameters/Type'
+        - $ref: '#/components/parameters/IfMatch'
+      responses:
+        '200':
+          description: Deleted
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/GenerationBody'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/rules:
+    get:
+      summary: List rules (deferred with the rules engine)
+      operationId: listRules
+      tags: [rules]
+      responses:
+        '501':
+          $ref: '#/components/responses/Problem'
+    post:
+      summary: Add a rule (deferred)
+      operationId: addRule
+      tags: [rules]
+      responses:
+        '501':
+          $ref: '#/components/responses/Problem'
+  /api/v1/rules/{id}:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      summary: Get a rule (deferred)
+      operationId: getRule
+      tags: [rules]
+      responses:
+        '501':
+          $ref: '#/components/responses/Problem'
+    put:
+      summary: Replace a rule (deferred)
+      operationId: putRule
+      tags: [rules]
+      responses:
+        '501':
+          $ref: '#/components/responses/Problem'
+    patch:
+      summary: Patch a rule (deferred)
+      operationId: patchRule
+      tags: [rules]
+      responses:
+        '501':
+          $ref: '#/components/responses/Problem'
+    delete:
+      summary: Delete a rule (deferred)
+      operationId: deleteRule
+      tags: [rules]
+      responses:
+        '501':
+          $ref: '#/components/responses/Problem'
+  /api/v1/rules:test:
+    post:
+      summary: Evaluate rules without answering (deferred)
+      operationId: testRules
+      tags: [rules]
+      responses:
+        '501':
+          $ref: '#/components/responses/Problem'
+  /api/v1/rulesets/{name}:import:
+    post:
+      summary: Import a domain set (deferred, Content-Length required)
+      operationId: importRuleset
+      tags: [rules]
+      parameters:
+        - $ref: '#/components/parameters/Name'
+      responses:
+        '501':
+          $ref: '#/components/responses/Problem'
+  /api/v1/upstreams:
+    get:
+      summary: List upstreams and forward mode
+      operationId: listUpstreams
+      tags: [diagnostics]
+      responses:
+        '200':
+          description: Upstreams
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UpstreamList'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/upstreams/{id}/health:
+    get:
+      summary: Health of one upstream
+      operationId: upstreamHealth
+      tags: [diagnostics]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Upstream health
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Upstream'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/config:reload:
+    post:
+      summary: Reload configuration (admin)
+      operationId: reloadConfig
+      tags: [storage]
+      responses:
+        '200':
+          description: Reloaded, with warnings
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfigReload'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/storage:
+    get:
+      summary: Storage status (admin)
+      operationId: getStorage
+      tags: [storage]
+      responses:
+        '200':
+          description: Storage status
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorageStatus'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/storage:flush:
+    post:
+      summary: Force a storage flush/commit (admin)
+      operationId: flushStorage
+      tags: [storage]
+      responses:
+        '200':
+          description: Flushed
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorageStatus'
+        default:
+          $ref: '#/components/responses/Problem'
+  /api/v1/storage:compact:
+    post:
+      summary: Trigger storage compaction/maintenance (admin)
+      operationId: compactStorage
+      tags: [storage]
+      responses:
+        '200':
+          description: Compacted
+          headers:
+            ETag:
+              $ref: '#/components/headers/GenerationETag'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/StorageStatus'
+        default:
+          $ref: '#/components/responses/Problem'
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Token from `dnxapi token create` (scope read or admin).
+  parameters:
+    Name:
+      name: name
+      in: path
+      required: true
+      schema: { type: string }
+    Type:
+      name: type
+      in: path
+      required: true
+      schema: { type: string, example: A }
+    Limit:
+      name: limit
+      in: query
+      schema: { type: integer, minimum: 1, maximum: 1000, default: 100 }
+    Cursor:
+      name: cursor
+      in: query
+      description: Opaque hex cursor from a previous list response.
+      schema: { type: string }
+    IfMatch:
+      name: If-Match
+      in: header
+      description: '"gen-N" expected generation; "*" or absent means no check.'
+      schema: { type: string }
+  headers:
+    GenerationETag:
+      description: Current storage generation after the operation.
+      schema: { type: string, example: '"gen-42"' }
+  responses:
+    Problem:
+      description: RFC 9457 problem document
+      content:
+        application/problem+json:
+          schema:
+            $ref: '#/components/schemas/Problem'
+  schemas:
+    Problem:
+      type: object
+      required: [type, title, status, detail, code]
+      properties:
+        type: { type: string, example: 'https://dnxpro.dev/problems/not-found' }
+        title: { type: string, example: 'Not Found' }
+        status: { type: integer, example: 404 }
+        detail: { type: string }
+        code: { type: string, example: NOT_FOUND }
+    Health:
+      type: object
+      properties:
+        status: { type: string, example: ok }
+        version: { type: string }
+    Ready:
+      type: object
+      properties:
+        ready: { type: boolean }
+    Status:
+      type: object
+      properties:
+        version: { type: string }
+        engine: { type: string }
+        io_uring_tier: { type: string, example: 'B (optimized)' }
+        ready: { type: boolean }
+        uptime_seconds: { type: integer, format: int64 }
+        storage_generation: { type: integer, format: int64 }
+        record_count: { type: integer }
+        zone_count: { type: integer }
+        listeners:
+          type: array
+          items: { type: string }
+        upstreams:
+          type: array
+          items:
+            $ref: '#/components/schemas/Upstream'
+        index_bytes: { type: integer, format: int64 }
+        forward_mode: { type: string }
+    StatusResponseProto:
+      description: Buffa StatusResponse message (application/x-protobuf).
+      type: object
+    Stats:
+      type: object
+      properties:
+        rss_bytes: { type: integer, format: int64 }
+        open_fds: { type: integer }
+        counters:
+          type: array
+          items:
+            type: object
+            properties:
+              name: { type: string }
+              value: { type: integer, format: int64 }
+        latency:
+          type: array
+          items:
+            type: object
+            properties:
+              upper_micros: { type: integer, format: int64 }
+              count: { type: integer, format: int64 }
+    QueryRequest:
+      type: object
+      required: [name]
+      properties:
+        name: { type: string, example: router.lan }
+        type:
+          description: Record type name or number. Defaults to A.
+          oneOf:
+            - { type: string, example: A }
+            - { type: integer }
+        client: { type: string }
+        trace: { type: boolean, default: false }
+    QueryRequestProto:
+      description: Buffa QueryRequest message.
+      type: object
+    QueryResponse:
+      type: object
+      properties:
+        rcode: { type: integer }
+        answers:
+          type: array
+          items:
+            $ref: '#/components/schemas/Record'
+        authority:
+          type: array
+          items:
+            $ref: '#/components/schemas/Record'
+        additional:
+          type: array
+          items:
+            $ref: '#/components/schemas/Record'
+        source: { type: string }
+        elapsed_micros: { type: integer, format: int64 }
+        trace:
+          type: array
+          items: { type: string }
+    Cache:
+      type: object
+      properties:
+        bytes: { type: integer, format: int64 }
+        records: { type: integer }
+        zones: { type: integer }
+        generation: { type: integer, format: int64 }
+        entries:
+          type: array
+          items:
+            $ref: '#/components/schemas/Record'
+    Record:
+      type: object
+      properties:
+        name: { type: string }
+        type: { type: integer }
+        type_name: { type: string }
+        class: { type: integer }
+        ttl: { type: integer }
+        rdata:
+          type: array
+          items: { type: string }
+    RecordProto:
+      description: Buffa Record message.
+      type: object
+    RecordBody:
+      type: object
+      required: [ttl, rdata]
+      properties:
+        ttl: { type: integer }
+        class: { type: integer }
+        rdata:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items: { type: string }
+    RecordList:
+      type: object
+      properties:
+        records:
+          type: array
+          items:
+            $ref: '#/components/schemas/Record'
+        next_cursor: { type: string }
+        generation: { type: integer, format: int64 }
+    Zone:
+      type: object
+      properties:
+        apex: { type: string }
+        class: { type: integer }
+        serial: { type: integer }
+        authoritative: { type: boolean }
+        record_count: { type: integer, format: int64 }
+    ZoneBody:
+      type: object
+      required: [apex]
+      properties:
+        apex: { type: string }
+        class: { type: integer, default: 1 }
+        serial: { type: integer, default: 1 }
+        authoritative: { type: boolean, default: true }
+    ZoneList:
+      type: object
+      properties:
+        zones:
+          type: array
+          items:
+            $ref: '#/components/schemas/Zone'
+        next_cursor: { type: string }
+        generation: { type: integer, format: int64 }
+    GenerationBody:
+      type: object
+      properties:
+        generation: { type: integer, format: int64 }
+    Upstream:
+      type: object
+      properties:
+        address: { type: string }
+        healthy: { type: boolean }
+        consecutive_failures: { type: integer }
+        queries: { type: integer, format: int64 }
+        timeouts: { type: integer, format: int64 }
+        failures: { type: integer, format: int64 }
+    UpstreamList:
+      type: object
+      properties:
+        mode: { type: string }
+        upstreams:
+          type: array
+          items:
+            $ref: '#/components/schemas/Upstream'
+    ConfigReload:
+      type: object
+      properties:
+        warnings:
+          type: array
+          items: { type: string }
+        toml: { type: string }
+    StorageStatus:
+      type: object
+      properties:
+        generation: { type: integer, format: int64 }
+        records: { type: integer, format: int64 }
+        zones: { type: integer, format: int64 }
+        snapshot_bytes: { type: integer, format: int64 }
+        message: { type: string }

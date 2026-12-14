@@ -1,0 +1,77 @@
+syntax = "proto3";
+
+package dnxpro.storage.v1;
+
+// The durable representation of an admin-managed RRset. RDATA is canonical,
+// uncompressed, lower-cased where the type carries names. Stored records are
+// persistent local data and never expire by TTL.
+message RrsetValue {
+  uint32 schema_version = 1;
+  uint32 ttl_seconds = 2;
+  repeated bytes canonical_rdata = 3;
+  uint32 flags = 4;
+}
+
+// Zone catalog entry. `canonical_apex_wire` is the lower-case wire form of the
+// apex name (label sequence terminated by the root label).
+message ZoneMetadata {
+  uint32 schema_version = 1;
+  uint32 dns_class = 2;
+  uint32 serial = 3;
+  // bit0 authoritative: a miss under this zone is answered NXDOMAIN/NODATA
+  // locally. Unset: a miss is forwarded upstream.
+  uint32 flags = 4;
+  bytes canonical_apex_wire = 5;
+}
+
+message DomainSetState {
+  uint64 set_id = 1;
+  uint64 active_version = 2;
+  uint64 entry_count = 3;
+}
+
+message ZoneFileState {
+  uint64 zone_id = 1;
+  uint64 active_generation = 2;
+  uint64 entry_count = 3;
+}
+
+message DatabaseMetadata {
+  uint32 schema_version = 1;
+  uint64 generation = 2;
+  uint64 rules_generation = 3;
+  uint32 flags = 4;
+  repeated DomainSetState sets = 5;
+  repeated ZoneFileState zones = 6;
+}
+
+// A record as stored in a snapshot. `name` is the canonical, lower-case ASCII
+// name without a trailing dot (the root is "."). `rdata` is the presentation
+// form encoded as canonical uncompressed wire RDATA.
+message StoredRecord {
+  string name = 1;
+  uint32 rtype = 2;
+  uint32 class = 3;
+  uint32 ttl = 4;
+  repeated bytes rdata = 5;
+  uint32 flags = 6;
+}
+
+message StoredZone {
+  string apex = 1;
+  uint32 class = 2;
+  uint32 serial = 3;
+  uint32 flags = 4;
+}
+
+// Complete database image. dnxpro commits by writing one immutable snapshot
+// generation, syncing it, and atomically renaming it into place. There is no
+// write-ahead log and no transaction or sequence-number state.
+message Snapshot {
+  uint32 schema_version = 1;
+  uint64 generation = 2;
+  uint64 rules_generation = 3;
+  repeated StoredRecord records = 4;
+  repeated StoredZone zones = 5;
+  uint32 flags = 6;
+}

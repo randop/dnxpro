@@ -1,0 +1,10 @@
+# Static musl ARMv7 cross build (plan rev3 sections 4.2, 15.2).
+# The io_uring_skip_arch_check cfg is ABI-gated: scripts/arm-release.sh
+# refuses to build unless scripts/check-io-uring-abi.sh passes for the
+# pinned io-uring version (=0.7.17).
+[target.armv7-unknown-linux-musleabihf]
+linker = "armv7l-linux-musleabihf-gcc"
+rustflags = ["-C", "target-feature=+crt-static", "--cfg", "io_uring_skip_arch_check"]
+
+[alias]
+arm-release = "build --release --target armv7-unknown-linux-musleabihf"

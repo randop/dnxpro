@@ -1,0 +1,87 @@
+syntax = "proto3";
+
+package dnxpro.rules.v1;
+
+// Reserved schema for the deferred rules engine (D-21). v1 ships the hook
+// points only; no namespace 0x06/0x08 keys are written and no control/API
+// request can mutate rules.
+
+message Match {
+  enum NameMode {
+    NAME_ANY = 0;
+    EXACT = 1;
+    SUFFIX = 2;
+    SUBDOMAINS_ONLY = 3;
+  }
+
+  NameMode name_mode = 1;
+  bytes name_wire = 2;
+  repeated uint32 qtypes = 3;
+  repeated bytes client_cidrs = 4;
+  uint32 view_id = 5;
+  uint32 qclass = 6;
+}
+
+message CidrMap {
+  bytes from_cidr = 1;
+  bytes to_addr = 2;
+}
+
+message Action {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    ANSWER = 1;
+    NXDOMAIN = 2;
+    NODATA = 3;
+    REFUSE = 4;
+    SERVFAIL = 5;
+    DROP = 6;
+    SINKHOLE = 7;
+    FORWARD_GROUP = 8;
+    REDIRECT_CNAME = 9;
+    REPLACE_ADDR = 20;
+    CLAMP_TTL = 21;
+    STRIP_TYPES = 22;
+    FILTER_AAAA = 23;
+    BOGUS_TO_NXDOMAIN = 24;
+    REBIND_PROTECT = 25;
+    RETARGET_CNAME = 26;
+    APPEND_RR = 27;
+    SET_RCODE = 28;
+  }
+
+  Kind kind = 1;
+  repeated bytes records = 2;
+  repeated CidrMap cidr_maps = 3;
+  repeated bytes cidr_list = 4;
+  repeated uint32 types = 5;
+  uint32 min_ttl = 6;
+  uint32 max_ttl = 7;
+  bytes target_name_wire = 8;
+  string group = 9;
+  uint32 rcode = 10;
+  uint32 sinkhole_ttl = 11;
+}
+
+message Rule {
+  uint32 schema_version = 1;
+  uint64 id = 2;
+  string name = 3;
+  bool enabled = 4;
+  int32 priority = 5;
+
+  enum Stage {
+    STAGE_UNSPECIFIED = 0;
+    PRE = 1;
+    POST = 2;
+  }
+
+  Stage stage = 6;
+  Match match = 7;
+  repeated Action actions = 8;
+  bool stop = 9;
+  string comment = 10;
+  uint64 created_unix_seconds = 11;
+  uint64 updated_unix_seconds = 12;
+  string source = 13;
+}
