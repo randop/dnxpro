@@ -97,10 +97,6 @@ api     -> io, proto, hyper (HTTP edge only)
 
 ## Configuration
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:a978293b63241409001104f3aa7ef64a5d5d82f564c5f0162bd8172502e95f95 -->
-
 `/etc/dnxpro.toml` plus an optional sibling `/etc/dnxpro.d/*.toml` merge
 directory. Validation is strict (unknown keys are errors; unenforceable
 limits fail startup). The default ACL admits private/loopback ranges only;
@@ -112,8 +108,6 @@ admitted may still receive answers after a reload, including queued UDP
 requests. Changes to `control.admin_gids`, `control.read_gids`,
 `admin_index.max_records` or `admin_index.ram_bytes` require a restart and
 cause reload to fail without replacing the active configuration.
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ## Durability in one paragraph
 

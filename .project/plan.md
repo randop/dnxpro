@@ -1195,13 +1195,7 @@ Errors use **RFC 9457 `application/problem+json`** with the stable control-proto
 
 ### 12.6 TLS and exposure
 
-<!-- coderabbit-ai-generated:v1 -->
-
-<!-- coderabbit-ai-generated-section:v1:949fc6b916fec7dc03dfb0afd1125191ed8068a6d58a63aed6ea105a1b4823fe -->
-
 The v1 API listens on loopback and does not provide TLS. Remote access requires an authenticated, encrypted tunnel terminating on the loopback listener. A TLS-terminating reverse proxy must connect to that listener. If TLS is later required, evaluate a rustls-based path against ARM32 size/CPU budgets and the io_uring-only rule (separate decision record).
-
-<!-- /coderabbit-ai-generated:v1 -->
 
 ---
 
