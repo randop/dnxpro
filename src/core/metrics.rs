@@ -176,9 +176,14 @@ impl Metrics {
     pub(super) fn configure_log(&self, capacity: usize) {
         let mut log = self.query_log.lock().expect("query log lock");
         self.query_log_capacity.store(capacity, Ordering::Relaxed);
+        if capacity == 0 {
+            *log = VecDeque::new();
+            return;
+        }
         while log.len() > capacity {
             log.pop_front();
         }
+        log.shrink_to(capacity);
     }
     /// Tail the query log, oldest first.
     #[must_use]
@@ -265,6 +270,7 @@ mod tests {
             assert_eq!(metrics.query_log(10)[0].sequence, 5);
             metrics.configure_log(0);
             assert!(metrics.query_log(10).is_empty());
+            assert_eq!(metrics.query_log.lock().expect("log").capacity(), 0);
         }
     }
 }

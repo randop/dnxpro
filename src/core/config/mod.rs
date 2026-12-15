@@ -133,6 +133,17 @@ pub struct ForwardConfig {
     pub domains: Vec<DomainConfig>,
 }
 
+impl ForwardConfig {
+    pub(super) fn remaining_endpoints(&self) -> Result<usize, ConfigError> {
+        const MAX_ENDPOINTS: usize = 64;
+        let configured =
+            self.upstreams.len() + self.domains.iter().map(|d| d.servers.len()).sum::<usize>();
+        MAX_ENDPOINTS
+            .checked_sub(configured)
+            .ok_or_else(|| ConfigError::Invalid("too many upstream endpoints".into()))
+    }
+}
+
 impl Default for ForwardConfig {
     fn default() -> Self {
         Self {
@@ -608,6 +619,7 @@ impl Config {
                 "forward.timeout_ms must be between 100 and 60000".to_owned(),
             ));
         }
+        self.forward.remaining_endpoints()?;
         for upstream in &self.forward.upstreams {
             parse_upstream(upstream)?;
         }
@@ -1002,6 +1014,13 @@ path = "/tmp/dnxpro-test-store"
     fn unknown_keys_are_rejected() {
         let text = MINIMAL.replace("[server]", "[server]\nnot_a_key = 1");
         assert!(Config::from_toml_str(&text).is_err());
+    }
+
+    #[test]
+    fn endpoint_limit_is_checked_before_startup() {
+        let mut config = Config::from_toml_str(MINIMAL).expect("config");
+        config.forward.upstreams = vec!["127.0.0.1".into(); 65];
+        assert!(config.validate().is_err());
     }
 
     #[test]

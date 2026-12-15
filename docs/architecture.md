@@ -99,7 +99,7 @@ api     -> io, proto, hyper (HTTP edge only)
 
 <!-- coderabbit-ai-generated:v1 -->
 
-<!-- coderabbit-ai-generated-section:v1:4e47bb888103ee5e81f9d9db78d2b76d65e9999900f088e1ef18609b9a7e6e8e -->
+<!-- coderabbit-ai-generated-section:v1:a978293b63241409001104f3aa7ef64a5d5d82f564c5f0162bd8172502e95f95 -->
 
 `/etc/dnxpro.toml` plus an optional sibling `/etc/dnxpro.d/*.toml` merge
 directory. Validation is strict (unknown keys are errors; unenforceable
@@ -107,7 +107,9 @@ limits fail startup). The default ACL admits private/loopback ranges only;
 an empty `acl.allow` refuses to start. Reload (SIGHUP or the control
 protocol) swaps pipeline-affecting configuration atomically; listener
 bindings and worker counts are startup-only in v1. Both reload paths apply
-ACL and query-log changes. Changes to `control.admin_gids`, `control.read_gids`,
+ACL and query-log changes. The ACL applies at admission: requests already
+admitted may still receive answers after a reload, including queued UDP
+requests. Changes to `control.admin_gids`, `control.read_gids`,
 `admin_index.max_records` or `admin_index.ram_bytes` require a restart and
 cause reload to fail without replacing the active configuration.
 

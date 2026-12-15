@@ -1129,7 +1129,7 @@ pub fn rdata_to_text(rtype_value: u16, bytes: &[u8]) -> Result<String, CodecErro
     Ok(match rdata {
         Rdata::A(addr) => addr.to_string(),
         Rdata::Aaaa(addr) => addr.to_string(),
-        Rdata::Minfo(a, b) => format!("{} {}", a.to_ascii(), b.to_ascii()),
+        Rdata::Minfo(_, _) => format!("\\# {} {}", bytes.len(), hex(bytes)),
         Rdata::Name(name) => name.to_ascii(),
         Rdata::Mx {
             preference,
@@ -1596,6 +1596,11 @@ mod tests {
         }
         assert_eq!(type_from_str(&type_to_str(65000)).expect("type"), 65000);
         assert!(type_from_str("TYPE65536").is_err());
+        let text = rdata_to_text(14, &[0, 0]).expect("MINFO");
+        assert_eq!(
+            rdata_from_text(14, &text).expect("MINFO round trip"),
+            [0, 0]
+        );
     }
     #[test]
     fn compressed_legacy_names_survive_relocation() {

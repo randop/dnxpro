@@ -42,7 +42,9 @@ pub fn stats(index: &LocalIndex) -> CacheStats {
 #[must_use]
 pub fn dump<'a>(index: &'a LocalIndex, name: Option<&str>, limit: usize) -> Vec<&'a StoredRrset> {
     let limit = limit.clamp(1, 1_000);
-    let name = name.map(|s| s.trim_end_matches('.').to_ascii_lowercase());
+    let name = name
+        .map(|s| s.trim_end_matches('.').to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
     index
         .records()
         .filter(|record| match name.as_deref() {
@@ -94,6 +96,7 @@ path = "/tmp/dnxpro-cache-test"
     #[test]
     fn suffix_filter_is_bounded_by_label_boundary() {
         let index = index();
+        assert_eq!(dump(&index, Some("..."), 2), dump(&index, None, 2));
         assert_eq!(dump(&index, Some("example.lan"), 100).len(), 2);
         assert_eq!(dump(&index, Some("ample.lan"), 100).len(), 0);
         assert_eq!(

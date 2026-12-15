@@ -14,9 +14,9 @@ use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};
-use std::os::unix::fs::MetadataExt;
 #[cfg(test)]
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -168,8 +168,16 @@ impl TokenStore {
     /// Returns [`TokenError`] for I/O failures, dangerous permissions, an
     /// unexpected owner, malformed lines, duplicate ids or too many tokens.
     pub fn load(path: &Path) -> Result<Self, TokenError> {
-        let file = File::open(path)?;
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(path)?;
         let metadata = file.metadata()?;
+        if !metadata.is_file() {
+            return Err(TokenError::Invalid(
+                "token file must be a regular file".into(),
+            ));
+        }
         if metadata.mode() & 0o077 != 0 {
             return Err(TokenError::Invalid(format!(
                 "{} must not be accessible by group or others (mode {:04o})",
@@ -700,6 +708,15 @@ mod tests {
         revoke(&path, &created.id).expect("revoke");
         let store = TokenStore::load(&path).expect("reload");
         assert!(store.is_empty());
+    }
+
+    #[test]
+    fn rejects_non_regular_files() {
+        let dir = tempfile::tempdir().expect("dir");
+        assert!(matches!(
+            TokenStore::load(dir.path()),
+            Err(TokenError::Invalid(_))
+        ));
     }
 
     #[test]

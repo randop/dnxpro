@@ -118,14 +118,10 @@ impl ApiConfig {
         {
             return Err("control timeout must be 1..=60 seconds".to_owned());
         }
-        if !self.listen.ip().is_loopback() && !self.allow_remote {
-            return Err(format!(
-                "refusing to bind {} without --allow-remote; the API has no TLS in v1",
-                self.listen
-            ));
-        }
         if !self.listen.ip().is_loopback() {
-            return Err("use a tunnel terminating on loopback".into());
+            return Err(
+                "bind to loopback and terminate an authenticated encrypted tunnel there".into(),
+            );
         }
         Ok(())
     }
@@ -335,7 +331,12 @@ impl Reply {
 
     fn with_etag(mut self, generation: u64) -> Self {
         if generation > 0 {
-            self.etag = Some(format!("\"gen-{generation}\""));
+            let suffix = if self.content_type == "application/x-protobuf" {
+                "-proto"
+            } else {
+                ""
+            };
+            self.etag = Some(format!("\"gen-{generation}{suffix}\""));
         }
         self
     }
@@ -443,19 +444,19 @@ async fn handle_inner(
             "response exceeds the configured response cap",
         ));
     }
-    if reply.status == 200 || reply.status == 201 || reply.status == 204 {
-        if let (Some(etag), Some(none_match)) = (&reply.etag, &meta.if_none_match) {
-            if etag_matches(none_match, etag) {
-                return Ok(Reply {
-                    status: 304,
-                    content_type: reply.content_type,
-                    body: Vec::new(),
-                    etag: Some(etag.clone()),
-                });
-            }
-        }
+    Ok(conditional_reply(reply, meta.if_none_match.as_deref()))
+}
+
+fn conditional_reply(mut reply: Reply, header: Option<&str>) -> Reply {
+    if matches!(reply.status, 200 | 201 | 204)
+        && header
+            .zip(reply.etag.as_deref())
+            .is_some_and(|(h, tag)| etag_matches(h, tag))
+    {
+        reply.status = 304;
+        reply.body.clear();
     }
-    Ok(reply)
+    reply
 }
 
 impl Meta {
@@ -603,8 +604,12 @@ fn query_get<'a>(query: &'a [(String, String)], key: &str) -> Option<&'a str> {
 }
 
 fn representation(meta: &Meta) -> Result<Representation, Problem> {
-    let accept = meta.accept.as_deref().unwrap_or("*/*");
+    select_representation(meta.accept.as_deref().unwrap_or("*/*"))
+}
+
+fn select_representation(accept: &str) -> Result<Representation, Problem> {
     let mut scores = [(0, 0u16); 2];
+    let mut advertised_proto = None;
     for range in accept.split(',') {
         let mut pieces = range.split(';');
         let media = pieces.next().unwrap_or("").trim().to_ascii_lowercase();
@@ -621,6 +626,9 @@ fn representation(meta: &Meta) -> Result<Representation, Problem> {
                     .filter(|v| (0.0..=1.0).contains(v))
                     .map_or(0, |v| (v * 1000.0).round() as u16);
             }
+        }
+        if media == "application/x-protobuf" {
+            advertised_proto = Some(advertised_proto.unwrap_or(0).max(q));
         }
         for (index, score) in scores.iter_mut().enumerate() {
             let specificity = match media.as_str() {
@@ -642,7 +650,7 @@ fn representation(meta: &Meta) -> Result<Representation, Problem> {
     } else {
         0
     };
-    let proto = scores[1].1;
+    let proto = advertised_proto.unwrap_or(scores[1].1);
     if proto > json || (proto > 0 && proto == json && scores[1].0 > scores[0].0) {
         return Ok(Representation::Protobuf);
     }
@@ -774,9 +782,10 @@ fn expected_generation(header: Option<&str>) -> Result<Option<u64>, Problem> {
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(text);
-    tag.strip_prefix("gen-")
-        .unwrap_or(tag)
-        .parse()
+    let tag = tag
+        .strip_prefix("gen-")
+        .map_or(tag, |n| n.strip_suffix("-proto").unwrap_or(n));
+    tag.parse()
         .map(Some)
         .map_err(|_| Problem::bad_request("invalid If-Match"))
 }
@@ -802,6 +811,21 @@ async fn dispatch(
 ) -> Result<Reply, Problem> {
     let _ = identity;
     let path: Vec<&str> = meta.segments.iter().map(String::as_str).collect();
+    if meta.if_match.is_some()
+        && matches!(
+            (meta.method.as_str(), path.as_slice()),
+            ("DELETE", ["cache"] | ["cache", _])
+                | (
+                    "POST",
+                    ["config:reload" | "storage:flush" | "storage:compact"]
+                )
+        )
+    {
+        return Err(Problem::from_control(
+            pb::StatusCode::FAILED_PRECONDITION,
+            "this operation cannot enforce If-Match",
+        ));
+    }
     match (meta.method.as_str(), path.as_slice()) {
         ("GET", ["status"]) => status_reply(state, representation).await,
         ("GET", ["stats"]) => stats_reply(state, representation).await,
@@ -1051,6 +1075,14 @@ async fn zones_reply(
     })
 }
 
+fn require_in(class: u32) -> Result<(), Problem> {
+    if class == 0 || class == u32::from(codec::CLASS_IN) {
+        Ok(())
+    } else {
+        Err(Problem::bad_request("REST endpoints support only class IN"))
+    }
+}
+
 async fn zone_add(
     state: &State,
     representation: Representation,
@@ -1077,6 +1109,7 @@ async fn zone_add(
         }
         BodyKind::Protobuf => decode_proto::<pb::Zone>(body)?,
     };
+    require_in(zone.class)?;
     let request = ZoneRequest {
         action: Some(pb::zone_request::Action::Add.into()),
         zone: Some(zone).into(),
@@ -1257,6 +1290,7 @@ async fn record_reply(
                     record
                 }
             };
+            require_in(record.class)?;
             RecordRequest {
                 action: Some(pb::record_request::Action::Put.into()),
                 record: Some(record).into(),
@@ -1915,6 +1949,30 @@ mod tests {
     }
 
     #[test]
+    fn binary_alias_cannot_override_exclusion() {
+        assert!(
+            select_representation("application/x-protobuf;q=0, application/octet-stream").is_err()
+        );
+        assert_eq!(
+            select_representation("application/protobuf").expect("alias"),
+            Representation::Protobuf
+        );
+    }
+
+    #[test]
+    fn conditional_reads_are_representation_specific() {
+        let json = Reply::json(200, &7).with_etag(7);
+        let tag = json.etag.clone();
+        assert_eq!(conditional_reply(json, tag.as_deref()).status, 304);
+        let binary = conditional_reply(Reply::proto(200, vec![7]).with_etag(7), tag.as_deref());
+        assert_eq!(binary.status, 200);
+        assert_eq!(binary.content_type, "application/x-protobuf");
+        assert_eq!(binary.body, [7]);
+        let binary_tag = binary.etag.clone();
+        assert_eq!(conditional_reply(binary, binary_tag.as_deref()).status, 304);
+    }
+
+    #[test]
     fn proto_etag() {
         let r = pb::Response {
             body: Some(response::Body::Record(Box::new(pb::RecordResponse {
@@ -1925,7 +1983,11 @@ mod tests {
         };
         let reply = reply_from_generation::<()>(r, Representation::Protobuf, |_| unreachable!())
             .expect("reply");
-        assert_eq!(into_http(reply).headers()["etag"], "\"gen-7\"");
+        assert_eq!(into_http(reply).headers()["etag"], "\"gen-7-proto\"");
+        assert_eq!(
+            expected_generation(Some("\"gen-7-proto\"")).expect("tag"),
+            Some(7)
+        );
     }
     #[test]
     fn etag_parsing_round_trips() {
@@ -1945,8 +2007,8 @@ mod tests {
         let mut config = ApiConfig::default();
         assert!(config.validate().is_ok());
         config.listen = "0.0.0.0:8080".parse().expect("addr");
-        assert!(config.validate().is_err());
+        let diagnostic = config.validate().expect_err("wildcard");
         config.allow_remote = true;
-        assert!(config.validate().is_err());
+        assert_eq!(config.validate().expect_err("wildcard"), diagnostic);
     }
 }

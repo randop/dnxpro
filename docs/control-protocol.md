@@ -58,11 +58,19 @@ calling, so both layers must agree (defense in depth).
 | `Log` | set level / tail the bounded RAM log ring |
 | `Shutdown` | orderly stop (admin; optional force flag) |
 
+<!-- coderabbit-ai-generated:v1 -->
+
+<!-- coderabbit-ai-generated-section:v1:60a6a8c83cf8fcb6f0910c0636759fffe5d251bcc3c07f9a403f45c867819da2 -->
+
 Mutating calls are acknowledged only after the durable commit returns
 (flush-before-ack; see `docs/durability.md`). Responses for record/zone/
 cache/storage mutations carry the new generation, which the REST layer
-exposes as the `ETag: "gen-N"` header (`If-Match` on writes,
-`If-None-Match` on reads).
+exposes as `ETag: "gen-N"` for JSON and `ETag: "gen-N-proto"` for protobuf.
+Record and zone writes accept either format as a single strong `If-Match`
+tag for generation N. Conditional reads compare `If-None-Match` with the
+selected representation’s tag.
+
+<!-- /coderabbit-ai-generated:v1 -->
 
 ## Clients
 

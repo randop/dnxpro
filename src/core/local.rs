@@ -86,6 +86,22 @@ impl LocalIndex {
         dataset: &crate::storage::store::Candidate<'_>,
         config: &Config,
     ) -> Result<Self, String> {
+        let mut estimated_bytes = dataset
+            .records()
+            .filter(|(_, r)| r.class == codec::CLASS_IN)
+            .map(|(key, r)| key.len() + r.estimated_bytes())
+            .chain(
+                dataset
+                    .zones()
+                    .map(|(key, z)| key.len() + z.apex.len() + 64),
+            )
+            .fold(0usize, usize::saturating_add);
+        if estimated_bytes as u64 > config.admin_index.ram_bytes {
+            return Err(format!(
+                "local index needs {estimated_bytes} bytes, cap is {}",
+                config.admin_index.ram_bytes
+            ));
+        }
         let mut records = BTreeMap::new();
         for (key, record) in dataset.records() {
             if record.class != codec::CLASS_IN {
@@ -98,9 +114,7 @@ impl LocalIndex {
         }
 
         let mut zones = Vec::new();
-        let mut zone_bytes = 0;
-        for (key, zone) in dataset.zones() {
-            zone_bytes += key.len() + zone.apex.len() + 64;
+        for (_, zone) in dataset.zones() {
             if zone.class != codec::CLASS_IN {
                 continue;
             }
@@ -148,16 +162,10 @@ impl LocalIndex {
                 .then_with(|| left.name.cmp(&right.name))
         });
 
-        let estimated_bytes = records
+        estimated_bytes += overrides
             .iter()
-            .map(|(key, value)| key.len() + value.estimated_bytes())
-            .sum::<usize>()
-            + zone_bytes
-            + overrides
-                .iter()
-                .map(|entry| entry.name.to_ascii().len() + 32 + entry.addresses.len() * 24)
-                .sum::<usize>();
-        let mut estimated_bytes = estimated_bytes;
+            .map(|entry| entry.name.to_ascii().len() + 32 + entry.addresses.len() * 24)
+            .sum::<usize>();
         for path in &config.local.hosts_files {
             let text = crate::io::read_text(path.as_ref(), 1024 * 1024)
                 .map_err(|err| format!("reading hosts file {path}: {err}"))?;
@@ -296,12 +304,12 @@ impl LocalIndex {
         }
 
         // 4. Address overrides for a name or suffix.
+        let address_override = self
+            .overrides
+            .iter()
+            .find(|entry| name.is_subdomain_of(&entry.name));
         if qtype == codec::rtype::A || qtype == codec::rtype::AAAA || qtype == codec::rtype::ANY {
-            if let Some(entry) = self
-                .overrides
-                .iter()
-                .find(|entry| name.is_subdomain_of(&entry.name))
-            {
+            if let Some(entry) = address_override {
                 let records = entry
                     .addresses
                     .iter()
@@ -312,7 +320,7 @@ impl LocalIndex {
                     })
                     .filter_map(|addr| address_record(name, *addr, entry.ttl))
                     .collect::<Vec<_>>();
-                if !records.is_empty() {
+                if !records.is_empty() || zone_rule.is_none() {
                     return LocalLookup::Answer(LocalAnswer {
                         soa: None,
                         records,
@@ -322,16 +330,6 @@ impl LocalIndex {
                         zone: None,
                     });
                 }
-                // An override for this suffix with the wrong family is NODATA,
-                // not a forward.
-                return LocalLookup::Answer(LocalAnswer {
-                    soa: None,
-                    records: Vec::new(),
-                    rcode: 0,
-                    authoritative: true,
-                    source: "address",
-                    zone: None,
-                });
             }
         }
 
@@ -341,7 +339,8 @@ impl LocalIndex {
                 return LocalLookup::Forward;
             }
             let prefix = owner_prefix(name);
-            let exists = zone.apex.label_count() == name.label_count()
+            let exists = address_override.is_some()
+                || zone.apex.label_count() == name.label_count()
                 || self
                     .records
                     .range::<Vec<u8>, _>((Bound::Included(&prefix), Bound::Unbounded))
@@ -352,13 +351,18 @@ impl LocalIndex {
                     .range::<Vec<u8>, _>((Bound::Included(&text), Bound::Unbounded))
                     .next()
                     .is_some_and(|(k, _)| k.starts_with(&text));
-            let soa = if exists {
-                None
-            } else {
-                self.admin_answer(&zone.apex, codec::rtype::SOA)
-                    .into_iter()
-                    .find(|r| r.rtype == codec::rtype::SOA && r.name == zone.apex)
-            };
+            let mut soa = self
+                .admin_answer(&zone.apex, codec::rtype::SOA)
+                .into_iter()
+                .find(|r| r.rtype == codec::rtype::SOA && r.name == zone.apex);
+            if let Some(Record {
+                ttl,
+                rdata: Rdata::Soa { minimum, .. },
+                ..
+            }) = &mut soa
+            {
+                *ttl = (*ttl).min(*minimum);
+            }
             return LocalLookup::Answer(LocalAnswer {
                 records: vec![],
                 soa,
@@ -761,6 +765,31 @@ local_ttl = 60
             answer.records[0].rdata,
             Rdata::Name(Name::from_ascii("printer.lan").expect("n"))
         );
+    }
+
+    #[test]
+    fn override_misses_follow_zone_policy() {
+        let mut cfg = config();
+        cfg.local.addresses.push(AddressConfig {
+            name: "local.example.lan".into(),
+            addr: vec!["127.0.0.1".into()],
+        });
+        let mut data = dataset();
+        let owner = Name::from_ascii("local.example.lan").expect("owner");
+        for authoritative in [true, false] {
+            for zone in data.zones.values_mut() {
+                zone.authoritative = authoritative;
+            }
+            let index = LocalIndex::build(&data, &cfg).expect("index");
+            for qtype in [codec::rtype::AAAA, codec::rtype::TXT] {
+                match index.lookup(&owner, qtype) {
+                    LocalLookup::Forward => assert!(!authoritative),
+                    LocalLookup::Answer(answer) => {
+                        assert!(authoritative && answer.records.is_empty() && answer.rcode == 0)
+                    }
+                }
+            }
+        }
     }
 
     #[test]

@@ -56,6 +56,14 @@ impl std::fmt::Display for ServerError {
     }
 }
 
+impl ServerError {
+    /// Only a concurrent publication makes this reload transient.
+    #[must_use]
+    pub fn publication_busy(&self) -> bool {
+        matches!(self, Self::Pipeline(message) if message == super::pipeline::PUBLICATION_BUSY)
+    }
+}
+
 impl std::error::Error for ServerError {}
 
 impl From<io::Error> for ServerError {
@@ -626,6 +634,8 @@ impl Server {
             if let Err(error) = store.shutdown() {
                 first_error.get_or_insert(error);
             }
+        } else {
+            return Err(io::Error::other("store still in use during shutdown"));
         }
         log::info!(
             "dnxpro stopped: {} total queries, {} forwarded",

@@ -158,6 +158,24 @@ struct Inner {
     estimated_bytes: usize,
 }
 
+impl Inner {
+    fn install(
+        &mut self,
+        tree: &AnyTree,
+        batch: WriteBatch,
+        seqno: SeqNo,
+        generation: u64,
+    ) -> Result<(), StoreError> {
+        self.pending = Some((seqno, generation));
+        if let Err(error) = tree.apply_batch(batch, seqno) {
+            // The pinned engine checks all operations before appending any entry.
+            self.pending = None;
+            return Err(error.into());
+        }
+        Ok(())
+    }
+}
+
 /// The LSM engine itself. Owned by the dedicated storage worker thread;
 /// everything outside `src/storage` talks to the [`Store`] façade.
 pub(crate) struct Engine {
@@ -398,9 +416,8 @@ impl Engine {
         };
         let mut inner = self.inner.lock().expect("store lock poisoned");
         let seqno = self.seqno.next();
-        inner.pending = Some((seqno, generation));
         let tree = self.tree();
-        tree.apply_batch(planned.batch, seqno)?;
+        inner.install(tree, planned.batch, seqno, generation)?;
         tree.flush_active_memtable(0)?;
         tree.persist_flushes()?;
         self.visible_seqno.fetch_max(seqno.saturating_add(1));
@@ -1584,6 +1601,30 @@ mod tests {
             rdatas: vec![vec![192, 0, 2, 1]],
             flags: 0,
         }
+    }
+
+    #[test]
+    fn refused_batch_does_not_require_reconciliation() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (engine, _) = Engine::open(options(dir.path())).expect("open");
+        let shared = SharedState::new(dir.path().to_owned());
+        let mut batch = WriteBatch::new();
+        batch.insert("duplicate", "value");
+        batch.remove("duplicate");
+        assert!(engine
+            .inner
+            .lock()
+            .expect("lock")
+            .install(engine.tree(), batch, engine.seqno.next(), 1)
+            .is_err());
+        for name in ["a.example", "b.example"] {
+            engine
+                .commit_mutation(&shared, None, Mutation::PutRecord(rrset(name)))
+                .expect("commit");
+        }
+        let restored = engine.reload().expect("reload");
+        assert_eq!((restored.generation, restored.record_count()), (2, 2));
+        engine.shutdown();
     }
 
     #[test]

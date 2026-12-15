@@ -1,5 +1,5 @@
 //! Forwarder integration tests through a real `Server`: local-first answers,
-//! upstream mocking, failover from a blackhole upstream, and ACL denial.
+//! upstream mocking, ordered failover after SERVFAIL, and ACL denial.
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 use std::io;
@@ -196,37 +196,73 @@ fn forwarded_query_uses_mock_upstream() {
 }
 
 #[test]
-fn failover_skips_blackhole_upstream() {
-    let (good, stop, handle) = start_mock_upstream();
-    // Blackhole: bound but silent.
-    let blackhole = UdpSocket::bind("127.0.0.1:0").expect("blackhole bind");
-    let blackhole_addr = blackhole.local_addr().expect("blackhole addr");
-
+fn failover_waits_for_first_upstream_failure() {
+    let first = UdpSocket::bind("127.0.0.1:0").expect("first");
+    let second = UdpSocket::bind("127.0.0.1:0").expect("second");
     let dir = tempfile::tempdir().expect("tempdir");
     let toml = base_toml(
         dir.path(),
-        &format!(r#"upstreams = ["{blackhole_addr}", "{good}"]"#),
+        &format!(
+            r#"upstreams = ["{}", "{}"]"#,
+            first.local_addr().expect("first"),
+            second.local_addr().expect("second")
+        ),
         "",
-    );
+    )
+    .replace("timeout_ms = 300", "timeout_ms = 4000");
     let server = start_server(dir.path(), &toml);
-    let response = udp_query(&server, &query_bytes(0x3333, "example.com"));
+    let response = std::thread::scope(|scope| {
+        let client = scope.spawn(|| udp_query(&server, &query_bytes(0x3333, "example.com")));
+        let mut buf = [0; 4096];
+        first
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("timeout");
+        let (n, peer) = first.recv_from(&mut buf).expect("first attempt");
+        let q = parse(&buf[..n]);
+        assert_eq!(
+            q.questions,
+            parse(&query_bytes(0x3333, "example.com")).questions
+        );
+        second.set_nonblocking(true).expect("nonblocking");
+        let until = std::time::Instant::now() + Duration::from_millis(50);
+        loop {
+            match second.recv(&mut buf) {
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                other => panic!("unexpected second attempt before SERVFAIL: {other:?}"),
+            }
+            if std::time::Instant::now() >= until {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        second.set_nonblocking(false).expect("blocking");
+        let failure = Message::response_for(&q, 2);
+        first
+            .send_to(&codec::serialize(&failure, 1232).expect("SERVFAIL"), peer)
+            .expect("fail first");
+        second
+            .set_read_timeout(Some(Duration::from_secs(1)))
+            .expect("timeout");
+        let (n, peer) = second.recv_from(&mut buf).expect("second attempt");
+        let q = parse(&buf[..n]);
+        let mut reply = Message::response_for(&q, 0);
+        reply.answers.push(Record {
+            name: q.questions[0].name.clone(),
+            rtype: codec::rtype::A,
+            class: CLASS_IN,
+            ttl: 60,
+            rdata: Rdata::A(Ipv4Addr::new(203, 0, 113, 7)),
+        });
+        second
+            .send_to(&codec::serialize(&reply, 1232).expect("answer"), peer)
+            .expect("reply");
+        client.join().expect("client")
+    });
     assert_eq!(
         response.header.rcode, 0,
         "failover must reach the good upstream"
     );
     assert_eq!(response.answers.len(), 1);
     server.stop().expect("stop");
-    blackhole.set_nonblocking(true).expect("nonblocking");
-    let mut buf = [0; 4096];
-    let n = blackhole.recv(&mut buf).expect("first attempt");
-    let q = codec::parse(&buf[..n]).expect("question");
-    assert_eq!(
-        q.questions,
-        codec::parse(&query_bytes(0x3333, "example.com"))
-            .expect("query")
-            .questions
-    );
-    drop(blackhole);
-    stop.store(true, Ordering::SeqCst);
-    let _ = handle.join();
 }

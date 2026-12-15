@@ -83,9 +83,10 @@ pub fn from_slice<T>(input: &[u8]) -> Result<T, JsonError>
 where
     T: serde::de::DeserializeOwned,
 {
-    check_bounds(input)?;
+    let _checked = check_bounds(input)?;
     #[cfg(feature = "api-json")]
     {
+        let input = _checked.as_ref();
         // `from_slice` borrows strings without unescaping; the escaped
         // variant copies decoded strings into a scratch buffer sized by the
         // (already bounded) input, which is what owned DTO fields need.
@@ -131,14 +132,55 @@ fn encode_core<T: serde::Serialize + ?Sized>(value: &T) -> Option<String> {
     }
 }
 
-/// Reject documents nested deeper than [`MAX_DEPTH`] before the recursive
-/// deserializer sees them, and enforce the string/container/number limits
-/// the crate does not know about. The scan is string-aware so brackets
-/// inside string literals do not count. Grammar validity (escapes,
-/// surrogates, UTF-8) is left to the deserializer; this pass only measures
-/// decoded string lengths.
-fn check_bounds(input: &[u8]) -> Result<(), JsonError> {
-    // The deserializer checks grammar; count tokens even in ignored fields.
+fn unicode_unit(input: &[u8], i: usize) -> Result<u16, JsonError> {
+    input
+        .get(i..i + 4)
+        .filter(|s| s.iter().all(u8::is_ascii_hexdigit))
+        .and_then(|s| std::str::from_utf8(s).ok())
+        .and_then(|s| u16::from_str_radix(s, 16).ok())
+        .ok_or_else(|| JsonError::new(i, "invalid Unicode escape"))
+}
+
+// IgnoredAny in serde-json-core skips arbitrary bytes up to a delimiter.
+// Check the complete scalar, including fraction and exponent syntax, first.
+fn valid_scalar(mut s: &[u8]) -> bool {
+    if matches!(s, b"true" | b"false" | b"null") {
+        return true;
+    }
+    fn digits(s: &mut &[u8]) -> bool {
+        let n = s.iter().take_while(|b| b.is_ascii_digit()).count();
+        *s = &s[n..];
+        n > 0
+    }
+    s = s.strip_prefix(b"-").unwrap_or(s);
+    if let Some(rest) = s.strip_prefix(b"0") {
+        s = rest;
+    } else if !digits(&mut s) {
+        return false;
+    }
+    if let Some(mut rest) = s.strip_prefix(b".") {
+        if !digits(&mut rest) {
+            return false;
+        }
+        s = rest;
+    }
+    if matches!(s.first(), Some(b'e' | b'E')) {
+        s = &s[1..];
+        if matches!(s.first(), Some(b'+' | b'-')) {
+            s = &s[1..];
+        }
+        if !digits(&mut s) {
+            return false;
+        }
+    }
+    s.is_empty()
+}
+
+/// Check limits before typed decoding. Allocate a normalized copy only for
+/// escaped surrogate pairs, which the codec cannot unescape as one scalar.
+fn check_bounds(input: &[u8]) -> Result<std::borrow::Cow<'_, [u8]>, JsonError> {
+    let mut normalized = Vec::new();
+    let mut copied = 0;
     let mut stack: Vec<(u8, usize, bool)> = Vec::new();
     let mut i = 0;
     while i < input.len() {
@@ -189,29 +231,28 @@ fn check_bounds(input: &[u8]) -> Result<(), JsonError> {
                         1
                     } else if input.get(i) == Some(&b'u') {
                         i += 1;
-                        // Decoded length of the \uXXXX unit; invalid hex and
-                        // lone surrogates count as 1 here and are rejected
-                        // by the deserializer. A high surrogate counts as
-                        // the 4-byte pair it must be followed by.
-                        let unit = input.get(i..i + 4).and_then(|text| {
-                            std::str::from_utf8(text)
-                                .ok()
-                                .and_then(|text| u16::from_str_radix(text, 16).ok())
-                        });
-                        let (decoded, high_surrogate) = match unit {
-                            Some(0xd800..=0xdbff) => (4, true),
-                            Some(0xdc00..=0xdfff) => (0, false),
-                            Some(n) => (
-                                char::from_u32(u32::from(n)).map_or(1, |ch| ch.len_utf8()),
-                                false,
-                            ),
-                            None => (1, false),
-                        };
-                        i = i.saturating_add(4);
-                        if high_surrogate && input.get(i..i + 2) == Some(b"\\u") {
-                            i = i.saturating_add(6);
+                        let unit = unicode_unit(input, i)?;
+                        let start = i - 2;
+                        i += 4;
+                        if (0xd800..=0xdbff).contains(&unit) {
+                            if input.get(i..i + 2) != Some(b"\\u") {
+                                return Err(JsonError::new(i, "missing low surrogate"));
+                            }
+                            let low = unicode_unit(input, i + 2)?;
+                            let ch = char::decode_utf16([unit, low])
+                                .next()
+                                .and_then(Result::ok)
+                                .ok_or_else(|| JsonError::new(i, "invalid surrogate pair"))?;
+                            normalized.extend_from_slice(&input[copied..start]);
+                            normalized.extend_from_slice(ch.encode_utf8(&mut [0; 4]).as_bytes());
+                            i += 6;
+                            copied = i;
+                            ch.len_utf8()
+                        } else {
+                            char::from_u32(u32::from(unit))
+                                .ok_or_else(|| JsonError::new(i, "lone low surrogate"))?
+                                .len_utf8()
                         }
-                        decoded
                     } else if i < input.len() {
                         i += 1;
                         1
@@ -223,27 +264,30 @@ fn check_bounds(input: &[u8]) -> Result<(), JsonError> {
                     }
                 }
             }
-            b'-' | b'0'..=b'9' => {
+            b':' | b',' => {}
+            _ => {
                 let start = i - 1;
                 while input
                     .get(i)
-                    .is_some_and(|c| matches!(c, b'0'..=b'9' | b'.' | b'e' | b'E' | b'+' | b'-'))
+                    .is_some_and(|c| !matches!(c, b',' | b']' | b'}'))
                 {
-                    i += 1
+                    i += 1;
                 }
-                if input[start..i]
-                    .iter()
-                    .filter(|c| c.is_ascii_digit())
-                    .count()
-                    > MAX_NUMBER_DIGITS
-                {
+                let token = input[start..i].trim_ascii_end();
+                if !valid_scalar(token) {
+                    return Err(JsonError::new(start, "invalid scalar"));
+                }
+                if token.iter().filter(|c| c.is_ascii_digit()).count() > MAX_NUMBER_DIGITS {
                     return Err(JsonError::new(i, "too many digits"));
                 }
             }
-            _ => {}
         }
     }
-    Ok(())
+    if copied == 0 {
+        return Ok(std::borrow::Cow::Borrowed(input));
+    }
+    normalized.extend_from_slice(&input[copied..]);
+    Ok(std::borrow::Cow::Owned(normalized))
 }
 
 #[cfg(test)]
@@ -268,6 +312,22 @@ mod tests {
     struct Numbers {
         big: Option<u64>,
         neg: Option<i64>,
+    }
+
+    #[cfg(feature = "api-json")]
+    #[test]
+    fn ignored_scalars_and_surrogate_pairs() {
+        for bad in ["01", "-01", "1.", "1e+", "truex", "null null", "+1"] {
+            assert!(
+                from_slice::<Doc>(format!(r#"{{"extra":[{bad}]}}"#).as_bytes()).is_err(),
+                "{bad}"
+            );
+        }
+        let escaped: Doc =
+            from_slice(br#"{"extra":[true,null,-1.25e+2],"c":"\ud83d\ude00"}"#).expect("pair");
+        let literal: Doc = from_slice(r#"{"c":"😀"}"#.as_bytes()).expect("UTF-8");
+        assert_eq!(escaped, literal);
+        assert_eq!(literal.c.as_deref(), Some("😀"));
     }
 
     #[cfg(feature = "api-json")]

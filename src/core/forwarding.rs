@@ -194,18 +194,10 @@ impl Forwarder {
     /// Returns a configuration error when a domain suffix or server is
     /// invalid.
     pub fn new(config: &Config) -> Result<Self, String> {
-        const MAX_ENDPOINTS: usize = 64;
-        let configured = config.forward.upstreams.len()
-            + config
-                .forward
-                .domains
-                .iter()
-                .map(|d| d.servers.len())
-                .sum::<usize>();
-        if configured > MAX_ENDPOINTS {
-            return Err("too many upstream endpoints".into());
-        }
-        let mut remaining = MAX_ENDPOINTS - configured;
+        let mut remaining = config
+            .forward
+            .remaining_endpoints()
+            .map_err(|e| e.to_string())?;
         let mut specs: Vec<UpstreamSpec> = Vec::new();
         for text in &config.forward.upstreams {
             specs.push(crate::core::config::parse_upstream(text).map_err(|err| err.to_string())?);
@@ -450,14 +442,22 @@ impl Forwarder {
         }
         let mut detail = String::from("no reply");
         let mut buffer = [0; 65535];
-        while !sockets.is_empty() && Instant::now() < deadline {
-            let ready = match crate::io::ring::ready(sockets.iter().map(|s| &s.1), deadline) {
+        let mut pending = Vec::new();
+        while (!sockets.is_empty() || !pending.is_empty()) && Instant::now() < deadline {
+            // While racing TCP, bound the UDP wait so a completed fallback can win
+            // even if all remaining UDP peers stay silent.
+            let wait_until = if pending.is_empty() {
+                deadline
+            } else {
+                deadline.min(Instant::now() + Duration::from_millis(2))
+            };
+            let ready = match crate::io::ring::ready(sockets.iter().map(|s| &s.1), wait_until) {
                 Ok(v) => v,
-                Err(e) if e.kind() == io::ErrorKind::TimedOut => break,
+                Err(e) if e.kind() == io::ErrorKind::TimedOut => Vec::new(),
                 Err(e) => return Err(problem(e)),
             };
             for i in ready.into_iter().rev() {
-                let (upstream, socket, started, outbound, bytes, addr) = &sockets[i];
+                let (_, socket, _, outbound, _, _) = &sockets[i];
                 let result = match socket.recv(&mut buffer) {
                     Ok(n) => match validate_reply(&buffer[..n], outbound) {
                         Err(e) => {
@@ -465,7 +465,24 @@ impl Forwarder {
                             continue;
                         }
                         Ok(reply) if reply.header.tc && self.tcp_fallback => {
-                            exchange_tcp(*addr, bytes, outbound, deadline)
+                            let (upstream, _, started, outbound, bytes, addr) = sockets.remove(i);
+                            if sockets.is_empty() && pending.is_empty() {
+                                let result = exchange_tcp(addr, &bytes, &outbound, deadline);
+                                if let Some(answer) =
+                                    accept(query, upstream, started, result, &mut detail)
+                                {
+                                    return Ok(answer);
+                                }
+                            } else {
+                                match start_fallback(addr, bytes, outbound, deadline) {
+                                    Ok(task) => pending.push((upstream, started, task)),
+                                    Err(e) => {
+                                        upstream.note_failure(false);
+                                        detail = e.to_string();
+                                    }
+                                }
+                            }
+                            continue;
                         }
                         Ok(reply) => Ok(reply),
                     },
@@ -479,36 +496,94 @@ impl Forwarder {
                     }
                     Err(e) => Err(e),
                 };
-                match result {
-                    Ok(reply) if !matches!(reply.header.rcode, 2 | 5) => {
-                        let elapsed = started.elapsed();
-                        upstream.note_success(elapsed);
-                        return Ok(Forwarded {
-                            response: finalize(query, reply),
-                            upstream: upstream.spec_string(),
-                            elapsed,
-                        });
-                    }
-                    Ok(reply) => {
-                        upstream.note_failure(false);
-                        detail = format!("rcode {}", reply.header.rcode)
-                    }
-                    Err(e) => {
-                        upstream.note_failure(matches!(
-                            e.kind(),
-                            io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                        ));
-                        detail = e.to_string()
+                let (upstream, _, started, ..) = sockets.remove(i);
+                if let Some(answer) = accept(query, upstream, started, result, &mut detail) {
+                    return Ok(answer);
+                }
+            }
+            for i in (0..pending.len()).rev() {
+                if pending[i].2.is_finished() {
+                    let (upstream, started, task) = pending.swap_remove(i);
+                    let result = task
+                        .join()
+                        .unwrap_or_else(|_| Err(io::Error::other("TCP fallback panicked")));
+                    if let Some(answer) = accept(query, upstream, started, result, &mut detail) {
+                        return Ok(answer);
                     }
                 }
-                sockets.remove(i);
             }
+        }
+        for (upstream, ..) in pending {
+            upstream.note_failure(true);
         }
         for (upstream, ..) in sockets {
             upstream.note_failure(true)
         }
         Err(ForwardError::NoAnswer { detail })
     }
+}
+
+fn accept(
+    query: &Message,
+    upstream: &Upstream,
+    started: Instant,
+    result: io::Result<Message>,
+    detail: &mut String,
+) -> Option<Forwarded> {
+    match result {
+        Ok(reply) if !matches!(reply.header.rcode, 2 | 5) => {
+            let elapsed = started.elapsed();
+            upstream.note_success(elapsed);
+            return Some(Forwarded {
+                response: finalize(query, reply),
+                upstream: upstream.spec_string(),
+                elapsed,
+            });
+        }
+        Ok(reply) => {
+            upstream.note_failure(false);
+            *detail = format!("rcode {}", reply.header.rcode)
+        }
+        Err(e) => {
+            upstream.note_failure(matches!(
+                e.kind(),
+                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+            ));
+            *detail = e.to_string()
+        }
+    }
+    None
+}
+
+// Losing attempts may outlive their caller until the query deadline. Bound
+// them across queries, including attempts from a previous configuration.
+fn start_fallback(
+    addr: SocketAddr,
+    bytes: Vec<u8>,
+    outbound: Message,
+    deadline: Instant,
+) -> io::Result<std::thread::JoinHandle<io::Result<Message>>> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+    struct Permit;
+    impl Drop for Permit {
+        fn drop(&mut self) {
+            ACTIVE.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+    ACTIVE
+        .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+            (n < 64).then_some(n + 1)
+        })
+        .map_err(|_| io::Error::other("TCP fallback capacity exhausted"))?;
+    let permit = Permit;
+    std::thread::Builder::new()
+        .name("dnxpro-fallback".into())
+        .stack_size(256 * 1024)
+        .spawn(move || {
+            let _permit = permit;
+            exchange_tcp(addr, &bytes, &outbound, deadline)
+        })
 }
 
 #[derive(Debug)]
@@ -565,8 +640,14 @@ fn exchange(
             Ok(length) => match validate_reply(&buffer[..length], &outbound) {
                 Ok(response) => {
                     if response.header.tc && tcp_fallback {
-                        return exchange_tcp(address, &bytes, &outbound, deadline)
-                            .map_err(ExchangeError::Io);
+                        return exchange_tcp(address, &bytes, &outbound, deadline).map_err(|e| {
+                            match e.kind() {
+                                io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock => {
+                                    ExchangeError::Timeout
+                                }
+                                _ => ExchangeError::Io(e),
+                            }
+                        });
                     }
                     return Ok(response);
                 }
@@ -579,12 +660,11 @@ fn exchange(
                     }
                 }
             },
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
             Err(err)
                 if matches!(
                     err.kind(),
-                    io::ErrorKind::WouldBlock
-                        | io::ErrorKind::TimedOut
-                        | io::ErrorKind::Interrupted
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
                 ) =>
             {
                 return Err(ExchangeError::Timeout);
@@ -769,6 +849,52 @@ path = "/tmp/dnxpro-forward-test"
         assert_eq!(result.response.answers.len(), 1);
         assert_eq!(result.response.header.id, 0x4242);
         live_handle.join().expect("join");
+    }
+
+    #[test]
+    fn stalled_tcp_fallback_does_not_block_udp_winner() {
+        let truncated = UdpSocket::bind("127.0.0.1:0").expect("udp");
+        let addr = truncated.local_addr().expect("addr");
+        let listener = std::net::TcpListener::bind(addr).expect("tcp");
+        let good = UdpSocket::bind("127.0.0.1:0").expect("good");
+        let good_addr = good.local_addr().expect("good addr");
+        let forwarder = Forwarder::new(&config(
+            &[addr.to_string(), good_addr.to_string()],
+            ForwardMode::AllServers,
+        ))
+        .expect("forwarder");
+        let worker = std::thread::spawn(move || forwarder.resolve(&query()));
+        let mut buf = [0; 4096];
+        let respond = |socket: &UdpSocket, buf: &mut [u8], tc| {
+            socket
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("timeout");
+            let (n, peer) = socket.recv_from(buf).expect("query");
+            let mut reply = Message::response_for(&codec::parse(&buf[..n]).expect("parse"), 0);
+            reply.header.tc = tc;
+            socket
+                .send_to(&codec::serialize(&reply, 1232).expect("reply"), peer)
+                .expect("send");
+        };
+        respond(&truncated, &mut buf, true);
+        listener.set_nonblocking(true).expect("nonblocking");
+        let start = Instant::now();
+        let _stalled = loop {
+            match listener.accept() {
+                Ok(stream) => break stream,
+                Err(e)
+                    if e.kind() == io::ErrorKind::WouldBlock
+                        && start.elapsed() < Duration::from_secs(2) =>
+                {
+                    std::thread::sleep(Duration::from_millis(1))
+                }
+                Err(e) => panic!("fallback connection: {e}"),
+            }
+        };
+        respond(&good, &mut buf, false);
+        let result = worker.join().expect("worker").expect("UDP winner");
+        assert!(!result.response.header.tc);
+        assert_eq!(result.response.header.id, query().header.id);
     }
 
     #[test]

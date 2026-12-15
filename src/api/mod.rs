@@ -115,7 +115,7 @@ pub fn usage() -> String {
            --listen ADDR            bind address (default {})\n\
            --control-socket PATH    dnxpro control socket\n\
            --tokens PATH            bearer-token file (mode 0600)\n\
-           --allow-remote           remote access requires an authenticated encrypted tunnel to loopback\n\
+           --allow-remote           compatibility only; listener must still bind to loopback\n\
            --max-connections N      concurrent connections (1..={})\n\
            --control-timeout SECS   control-call timeout (1..=60)\n\
          \n\

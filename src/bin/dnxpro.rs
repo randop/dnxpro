@@ -156,6 +156,7 @@ fn main() {
                         log::warn!("{warning}");
                     }
                 }
+                Err(error) if error.publication_busy() => reload.store(true, Ordering::SeqCst),
                 Err(error) => log::error!("reload failed: {error}"),
             }
         }

@@ -132,7 +132,7 @@ def analyze_file(path: Path):
     self_loops = []
 
     # Single sweep over braces, lock events and statement ends.
-    scopes = [set()]  # persistent (let-bound) locks per brace scope
+    scopes = [[]]  # persistent (let-bound) locks per brace scope
     temp_locks = set()  # temporary guards, live until ';'
     events = []
     for i, ch in enumerate(collapsed):
@@ -140,17 +140,27 @@ def analyze_file(path: Path):
             events.append((i, ch, None))
     for pos, name, fn_name in lock_events:
         events.append((pos, "lock", (name, fn_name)))
+    for m in re.finditer(r"(?<![\w.])(?:std::mem::|core::mem::)?drop\s*\(\s*(\w+)\s*\)\s*;", collapsed):
+        events.append((m.start(), "drop", m.group(1)))
     events.sort(key=lambda e: e[0])
 
     def active_locks():
         active = set(temp_locks)
         for scope in scopes:
-            active |= scope
+            active.update(lock for _, lock in scope)
         return active
 
     for pos, kind, payload in events:
         if kind == "{":
-            scopes.append(set())
+            scopes.append([])
+        elif kind == "drop":
+            for scope in reversed(scopes):
+                if any(guard == payload for guard, _ in scope):
+                    for i in range(len(scope) - 1, -1, -1):
+                        if scope[i][0] == payload:
+                            scope.pop(i)
+                            break
+                    break
         elif kind == "}":
             temp_locks.clear()
             if len(scopes) > 1:
@@ -176,10 +186,10 @@ def analyze_file(path: Path):
             )
             segment = collapsed[boundary + 1:pos]
             chain = collapsed[pos:].split(";")[0]
-            let_bound = bool(re.search(r"\blet\s+(?:mut\s+)?[A-Za-z_][\w]*\s*=", segment))
+            let_bound = re.search(r"\blet\s+(?:mut\s+)?([A-Za-z_]\w*)\s*=", segment)
             binds_guard = bool(re.search(r"\.(?:expect|unwrap\w*)\([^()]*\)\s*$", chain))
             if let_bound and binds_guard:
-                scopes[-1].add(name)
+                scopes[-1].append((let_bound.group(1), name))
             else:
                 temp_locks.add(name)
     return edges, self_loops

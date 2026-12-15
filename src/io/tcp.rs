@@ -28,7 +28,7 @@ pub trait TcpHandler: Send + Sync + 'static {
 pub struct TcpOptions {
     /// Maximum simultaneous connections.
     pub max_connections: usize,
-    /// Per-read and per-write timeout.
+    /// Absolute budget per incoming frame after its first byte, or per reply.
     pub io_timeout: Duration,
     /// Idle timeout between requests.
     pub idle_timeout: Duration,
@@ -163,9 +163,9 @@ fn serve_connection(
     stream.set_nodelay(true)?;
     let mut stream = super::ring::Timed(stream, std::time::Instant::now());
     while !stopped.load(Ordering::SeqCst) {
-        stream.1 = std::time::Instant::now() + options.io_timeout.min(options.idle_timeout);
+        stream.1 = std::time::Instant::now() + options.idle_timeout;
         let mut length_bytes = [0u8; 2];
-        match stream.read_exact(&mut length_bytes) {
+        match stream.read_exact(&mut length_bytes[..1]) {
             Ok(()) => {}
             Err(err)
                 if matches!(
@@ -180,6 +180,8 @@ fn serve_connection(
             }
             Err(err) => return Err(err),
         }
+        stream.1 = std::time::Instant::now() + options.io_timeout;
+        stream.read_exact(&mut length_bytes[1..])?;
         let length = usize::from(u16::from_be_bytes(length_bytes));
         if length < 12 {
             return Ok(());
@@ -218,6 +220,32 @@ mod tests {
             response.reverse();
             Some(response)
         }
+    }
+
+    #[test]
+    fn first_byte_starts_a_new_frame_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        let mut client =
+            TcpStream::connect(listener.local_addr().expect("address")).expect("connect");
+        let (stream, peer) = listener.accept().expect("accept");
+        let options = TcpOptions {
+            idle_timeout: Duration::from_millis(100),
+            io_timeout: Duration::from_secs(2),
+            ..TcpOptions::default()
+        };
+        client.write_all(&[0]).expect("first byte");
+        let worker = std::thread::spawn(move || {
+            serve_connection(stream, peer, &Reverser, &options, &AtomicBool::new(false))
+        });
+        std::thread::sleep(Duration::from_millis(200));
+        client
+            .write_all(b"\x0chello world!")
+            .expect("rest of frame");
+        let mut reply = [0; 14];
+        client.read_exact(&mut reply).expect("reply");
+        assert_eq!(&reply, b"\x00\x0c!dlrow olleh");
+        drop(client);
+        worker.join().expect("worker").expect("connection");
     }
 
     #[test]

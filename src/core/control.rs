@@ -10,7 +10,7 @@ use std::collections::VecDeque;
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -146,7 +146,6 @@ impl Drop for Endpoint {
 pub struct ControlServer {
     path: PathBuf,
     stopped: Arc<AtomicBool>,
-    connections: Arc<AtomicUsize>,
     handle: std::thread::JoinHandle<io::Result<()>>,
 }
 
@@ -205,29 +204,19 @@ impl ControlServer {
             std::fs::set_permissions(&path, permissions)?;
         }
         let stopped = Arc::new(AtomicBool::new(false));
-        let connections = Arc::new(AtomicUsize::new(0));
         let handle = {
             let path = path.clone();
             let stopped = Arc::clone(&stopped);
-            let connections = Arc::clone(&connections);
             std::thread::Builder::new()
                 .name("dnxpro-control".to_owned())
                 .spawn(move || {
                     let _endpoint = endpoint;
-                    serve(
-                        listener,
-                        context,
-                        max_connections.max(1),
-                        stopped,
-                        connections,
-                        path,
-                    )
+                    serve(listener, context, max_connections.max(1), stopped, path)
                 })?
         };
         Ok(Self {
             path,
             stopped,
-            connections,
             handle,
         })
     }
@@ -238,18 +227,9 @@ impl ControlServer {
     /// Returns the accept thread's error.
     pub fn stop(self) -> io::Result<()> {
         self.stopped.store(true, Ordering::SeqCst);
-        let result = self
-            .handle
+        self.handle
             .join()
-            .map_err(|_| io::Error::other("control accept thread panicked"))?;
-        // Wait briefly for connection threads to observe shutdown.
-        for _ in 0..50 {
-            if self.connections.load(Ordering::SeqCst) == 0 {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        }
-        result
+            .map_err(|_| io::Error::other("control accept thread panicked"))?
     }
 }
 
@@ -258,34 +238,37 @@ fn serve(
     context: Arc<ControlContext>,
     max_connections: usize,
     stopped: Arc<AtomicBool>,
-    connections: Arc<AtomicUsize>,
     path: PathBuf,
 ) -> io::Result<()> {
-    while !stopped.load(Ordering::SeqCst) {
+    let mut workers: Vec<(std::sync::Weak<UnixStream>, std::thread::JoinHandle<()>)> = Vec::new();
+    let result = loop {
+        if stopped.load(Ordering::SeqCst) {
+            break Ok(());
+        }
         match listener.accept() {
             Ok((stream, _)) => {
-                if connections.load(Ordering::SeqCst) >= max_connections {
-                    // Hard limit: shed the connection rather than queue it.
-                    drop(stream);
+                for i in (0..workers.len()).rev() {
+                    if workers[i].1.is_finished() {
+                        let _ = workers.swap_remove(i).1.join();
+                    }
+                }
+                if workers.len() >= max_connections {
                     continue;
                 }
-                connections.fetch_add(1, Ordering::SeqCst);
                 let context = Arc::clone(&context);
-                let connections = Arc::clone(&connections);
                 let stopped = Arc::clone(&stopped);
-                let reserved = Arc::clone(&connections);
-                if let Err(err) = std::thread::Builder::new()
+                let reader = Arc::new(stream);
+                let interrupt = Arc::downgrade(&reader);
+                let worker = std::thread::Builder::new()
                     .name("dnxpro-control-conn".to_owned())
                     .spawn(move || {
-                        if let Err(error) = serve_connection(&stream, &context, &stopped) {
+                        if let Err(error) = serve_connection(&reader, &context, &stopped) {
                             log::debug!("control connection ended: {error}");
                         }
-                        reserved.fetch_sub(1, Ordering::SeqCst);
-                    })
-                {
-                    connections.fetch_sub(1, Ordering::SeqCst);
-                    log::warn!("control spawn: {err}");
-                    std::thread::sleep(Duration::from_millis(25));
+                    });
+                match worker {
+                    Ok(handle) => workers.push((interrupt, handle)),
+                    Err(err) => log::warn!("control spawn: {err}"),
                 }
             }
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
@@ -294,11 +277,20 @@ fn serve(
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
             Err(error) => {
                 log::error!("control accept failed on {path:?}: {error}");
-                return Err(error);
+                break Err(error);
             }
         }
+    };
+    stopped.store(true, Ordering::SeqCst);
+    for (stream, _) in &workers {
+        if let Some(stream) = stream.upgrade() {
+            let _ = stream.shutdown(std::net::Shutdown::Read);
+        }
     }
-    Ok(())
+    for (_, worker) in workers {
+        let _ = worker.join();
+    }
+    result
 }
 
 fn serve_connection(
@@ -1932,9 +1924,13 @@ path = "{}"
         let ctx = context(dir.path());
         let path = dir.path().join("control.sock");
         let first = ControlServer::start(path.clone(), ctx.clone(), 2).expect("start");
-        assert!(ControlServer::start(path.clone(), ctx, 2).is_err());
-        let _client = UnixStream::connect(&path).expect("original socket");
+        assert!(ControlServer::start(path.clone(), ctx.clone(), 2).is_err());
+        let mut client = UnixStream::connect(&path).expect("original socket");
+        let status = request(request::Body::Status(Box::default()));
+        write_frame(&mut client, &status.encode_to_vec(), MAX_REQUEST_FRAME).expect("request");
+        read_frame(&mut client, MAX_RESPONSE_FRAME).expect("response");
         first.stop().expect("stop");
+        assert_eq!(Arc::strong_count(&ctx), 1, "connection retained context");
         assert!(!path.exists());
     }
     #[test]

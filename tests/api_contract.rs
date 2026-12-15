@@ -286,7 +286,9 @@ async fn query_put_get_and_etag_flow() {
     );
     let conditional = get_record.replace("Host:", &format!("If-None-Match: {tag}\r\nHost:"));
     assert_eq!(http(fixture.api_addr, conditional).await.status, 304);
-    let update = put_request.replace("192.0.2.9", "192.0.2.8");
+    let update = put_request
+        .replace("192.0.2.9", "192.0.2.8")
+        .replace("Host:", &format!("If-Match: {tag}\r\nHost:"));
     assert_eq!(http(fixture.api_addr, update).await.status, 200);
     let stale = put_request.replace("Host:", &format!("If-Match: {tag}\r\nHost:"));
     assert_eq!(http(fixture.api_addr, stale).await.status, 412);
@@ -304,6 +306,23 @@ async fn query_put_get_and_etag_flow() {
     );
     let forbidden = http(fixture.api_addr, forbidden_request).await;
     assert_eq!(forbidden.status, 403, "body: {}", forbidden.body);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsupported_if_match_is_rejected_before_dispatch() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fixture = start_fixture(dir.path()).await;
+    for (method, path) in [
+        ("DELETE", "cache"),
+        ("DELETE", "cache/example.lan"),
+        ("POST", "storage:flush"),
+        ("POST", "storage:compact"),
+        ("POST", "config:reload"),
+    ] {
+        let request = format!("{method} /api/v1/{path} HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer {}\r\nIf-Match: \"gen-1\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",fixture.admin_token);
+        let reply = http(fixture.api_addr, request).await;
+        assert_eq!(reply.status, 412, "{path}: {}", reply.body);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

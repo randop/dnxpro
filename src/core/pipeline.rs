@@ -43,6 +43,8 @@ struct Policy {
     bogus_priv: bool,
 }
 
+pub(super) const PUBLICATION_BUSY: &str = "index publication in progress; retry";
+
 struct Reservation(Arc<std::sync::atomic::AtomicBool>);
 impl Drop for Reservation {
     fn drop(&mut self) {
@@ -61,6 +63,8 @@ struct Runtime {
 /// Result of resolving one message.
 #[derive(Clone, Debug)]
 pub struct Resolution {
+    /// UDP limit from the policy that produced this reply.
+    pub edns_udp_max: u16,
     /// Response message.
     pub response: Message,
     /// Answer source for diagnostics (`local`, `hosts`, `admin`, `forward`,
@@ -209,7 +213,7 @@ impl Pipeline {
                 std::sync::atomic::Ordering::AcqRel,
                 std::sync::atomic::Ordering::Acquire,
             )
-            .map_err(|_| "index publication in progress; retry".to_owned())?;
+            .map_err(|_| PUBLICATION_BUSY.to_owned())?;
         Ok(Reservation(self.publishing.clone()))
     }
     pub(super) fn prepare(
@@ -255,12 +259,13 @@ impl Pipeline {
             return Err("stale snapshot; retry reload".into());
         }
         let old = &runtime.config;
-        if old.admin_index.max_records != config.admin_index.max_records
+        if old.server.listen != config.server.listen
+            || old.admin_index.max_records != config.admin_index.max_records
             || old.admin_index.ram_bytes != config.admin_index.ram_bytes
             || old.control.admin_gids != config.control.admin_gids
             || old.control.read_gids != config.control.read_gids
         {
-            return Err("admin index limits and control groups require restart".into());
+            return Err("listeners, admin index limits and control groups require restart".into());
         }
         runtime.acl = acl;
         runtime.epoch += 1;
@@ -298,13 +303,7 @@ impl Pipeline {
             Transport::Udp => usize::from(
                 query
                     .udp_payload_size()
-                    .min(
-                        self.runtime
-                            .read()
-                            .expect("pipeline lock")
-                            .policy
-                            .edns_udp_max,
-                    )
+                    .min(resolution.edns_udp_max)
                     .max(512),
             ),
         };
@@ -355,7 +354,7 @@ impl Pipeline {
                 steps.push("opcode is not QUERY".to_owned());
             }
             return self.finish(
-                query,
+                policy.edns_udp_max,
                 Message::response_for(query, 4),
                 "error",
                 started,
@@ -367,7 +366,7 @@ impl Pipeline {
                 steps.push(format!("question count {} rejected", query.questions.len()));
             }
             return self.finish(
-                query,
+                policy.edns_udp_max,
                 Message::response_for(query, 1),
                 "error",
                 started,
@@ -381,7 +380,7 @@ impl Pipeline {
         if let Some(opt) = opts.next() {
             if opts.next().is_some() {
                 return self.finish(
-                    query,
+                    policy.edns_udp_max,
                     Message::response_for(query, 1),
                     "error",
                     started,
@@ -394,7 +393,7 @@ impl Pipeline {
                 if let Some(rr) = reply.additional.last_mut() {
                     rr.ttl |= 1 << 24
                 }
-                return self.finish(query, reply, "error", started, steps);
+                return self.finish(policy.edns_udp_max, reply, "error", started, steps);
             }
         }
         let question = &query.questions[0];
@@ -403,7 +402,7 @@ impl Pipeline {
                 steps.push(format!("class {} refused", question.qclass));
             }
             return self.finish(
-                query,
+                policy.edns_udp_max,
                 Message::response_for(query, 5),
                 "error",
                 started,
@@ -434,7 +433,7 @@ impl Pipeline {
                         answer.rcode
                     ));
                 }
-                return self.finish(query, response, answer.source, started, steps);
+                return self.finish(policy.edns_udp_max, response, answer.source, started, steps);
             }
             LocalLookup::Forward => {
                 if trace {
@@ -450,7 +449,7 @@ impl Pipeline {
                 steps.push("domain-needed: single-label name not forwarded".to_owned());
             }
             return self.finish(
-                query,
+                policy.edns_udp_max,
                 Message::response_for(query, 3),
                 "local",
                 started,
@@ -464,7 +463,7 @@ impl Pipeline {
                         steps.push(format!("bogus-priv: {address} is private"));
                     }
                     return self.finish(
-                        query,
+                        policy.edns_udp_max,
                         Message::response_for(query, 3),
                         "local",
                         started,
@@ -486,14 +485,14 @@ impl Pipeline {
                         forwarded.elapsed.as_micros()
                     ));
                 }
-                self.finish(query, response, "forward", started, steps)
+                self.finish(policy.edns_udp_max, response, "forward", started, steps)
             }
             Err(ForwardError::LocalOnly) => {
                 if trace {
                     steps.push("local-only suffix: NXDOMAIN".to_owned());
                 }
                 self.finish(
-                    query,
+                    policy.edns_udp_max,
                     Message::response_for(query, 3),
                     "local-only",
                     started,
@@ -505,7 +504,7 @@ impl Pipeline {
                     steps.push("no upstream configured".to_owned());
                 }
                 self.finish(
-                    query,
+                    policy.edns_udp_max,
                     Message::response_for(query, 2),
                     "error",
                     started,
@@ -517,7 +516,7 @@ impl Pipeline {
                     steps.push(format!("forward failed: {detail}"));
                 }
                 self.finish(
-                    query,
+                    policy.edns_udp_max,
                     Message::response_for(query, 2),
                     "error",
                     started,
@@ -529,13 +528,14 @@ impl Pipeline {
 
     fn finish(
         &self,
-        _query: &Message,
+        edns_udp_max: u16,
         response: Message,
         source: &'static str,
         started: Instant,
         trace: Vec<String>,
     ) -> Resolution {
         Resolution {
+            edns_udp_max,
             response,
             source,
             elapsed: started.elapsed(),
@@ -799,6 +799,26 @@ local_ttl = 30
     }
 
     #[test]
+    fn reload_retries_only_after_publication_and_rejects_rebinding() {
+        let data = dataset();
+        let pipeline = pipeline(config(), &data);
+        let reservation = pipeline.reserve().expect("reserve");
+        assert_eq!(
+            pipeline.reload(config(), &data).expect_err("busy"),
+            PUBLICATION_BUSY
+        );
+        drop(reservation);
+        pipeline.reload(config(), &data).expect("released");
+        let mut next = config();
+        next.server.listen = vec!["127.0.0.1:1234".into()];
+        assert!(pipeline
+            .reload(next, &data)
+            .expect_err("restart")
+            .contains("restart"));
+        assert_eq!(pipeline.config().server.listen, config().server.listen);
+    }
+
+    #[test]
     fn reload_swaps_generation() {
         let pipeline = pipeline(config(), &dataset());
         let mut dataset = dataset();
@@ -891,5 +911,11 @@ local_ttl = 30
         let sub = ask("sub.example.lan");
         assert_eq!(sub.header.rcode, 0);
         assert!(sub.answers.is_empty());
+        assert_eq!(sub.authority[0].ttl, 0);
+        assert_eq!(missing.authority[0].ttl, 0);
+        assert!(ask("example.lan")
+            .answers
+            .iter()
+            .any(|rr| rr.rtype == codec::rtype::SOA && rr.ttl > 0));
     }
 }

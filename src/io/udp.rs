@@ -60,7 +60,7 @@ impl Reply {
     /// Queue a response for transmission. Dropping the bytes without calling
     /// this method models a lost datagram, which UDP permits.
     pub fn send(self, bytes: Vec<u8>) {
-        if bytes.len() > MAX_UDP_BYTES {
+        if bytes.is_empty() || bytes.len() > MAX_UDP_BYTES {
             return;
         }
         if self
@@ -231,6 +231,16 @@ pub struct UdpReactor {
     receive_errors: u64,
 }
 
+impl Drop for UdpReactor {
+    fn drop(&mut self) {
+        // A panic or a broken ring may prevent reaping the target CQEs.
+        // The kernel still owns these buffers; retain them until process exit.
+        if self.pending_receives != 0 {
+            std::mem::forget(std::mem::take(&mut self.slots));
+        }
+    }
+}
+
 impl UdpReactor {
     /// Create a reactor for `socket` with `slots` outstanding receives.
     ///
@@ -277,14 +287,7 @@ impl UdpReactor {
     pub fn run(mut self) -> io::Result<()> {
         let result = self.run_loop();
         self.stopped.store(true, Ordering::SeqCst);
-        if let Err(e) = self.shutdown() {
-            // A broken ring cannot confirm cancellation. Preserve outstanding kernel
-            // buffers until process exit; the daemon treats reactor exit as fatal.
-            if self.pending_receives != 0 {
-                std::mem::forget(std::mem::take(&mut self.slots));
-            }
-            return Err(e);
-        }
+        self.shutdown()?;
         result
     }
     fn wait(&self) -> io::Result<()> {
@@ -643,6 +646,7 @@ mod tests {
         assert_eq!(peer, client.local_addr().expect("client addr"));
         waker.stop();
         handle.join().expect("join").expect("reactor");
+        assert!(rx.try_recv().is_err(), "truncated datagram dispatched");
     }
 
     #[test]
@@ -670,6 +674,7 @@ mod tests {
             tx,
             wake,
         };
+        reply.clone().send(Vec::new());
         reply.send(vec![0u8; MAX_UDP_BYTES + 1]);
         assert!(matches!(
             rx.recv_timeout(Duration::from_millis(50)),
