@@ -28,7 +28,7 @@ src/io       io_uring reactor, rings, pinned buffer arenas, sockets, timers, rin
 src/storage  database and file operations: LSM, keys, repos, commit path, immutable zone files + read path (storage/zone), FileOps, UBIFS checks
 src/core     DNS service: codec.rs, listeners, forwarder, admin read cache, local data, rewrite, config, control handlers
 src/tool     dnxtool CLI
-src/api      dnxapi HTTP REST core (hyper; JSON via serde-json-core behind api-json)
+src/api      dnxapi HTTP REST core (hyper; JSON via serde-json-core, request parsing behind api-json)
 src/proto    generated Buffa code only (no logic)
 src/bin      ~30-line mains only (no logic)
 ```
@@ -45,7 +45,7 @@ api     -> io (ring, TCP, ctl client), proto
 
 - `tool` and `api` must never link `storage`, `core` or the LSM engine. Check with `cargo tree -e normal --features tool` / `--features api`.
 - **`coordinode-lsm-tree` is a critical dependency.** The durable store in `src/storage` must be built on it (pinned git revision in `Cargo.toml`, `IoUringRawFs` backend), and only `src/storage` may use it. Do not remove it, replace it with a hand-rolled store, or downgrade it to an optional extra without a decision record superseding plan D-20.
-- Only `src/io` may depend on the `io-uring` crate. Only `src/api` may depend on `hyper`, `http-body-util`, `bytes` and `serde-json-core` (the last only behind feature `api-json`); `hyper` and `serde-json-core` must be absent from `dnxpro` and `dnxtool` builds. `tokio` may appear only through hyper and only with the `sync` feature (`cargo tree -e features -i tokio`). `hyper-util`, `anyhow`, `tracing`, `clap`, any async runtime and the full `serde_json` crate are not allowed. `serde` traits/derive may be used only as the trait surface of `serde-json-core` inside `src/api`. The approved list is plan §4.3.
+- Only `src/io` may depend on the `io-uring` crate. Only `src/api` may depend on `hyper`, `http-body-util`, `bytes` and `serde-json-core` (linked by feature `api`; JSON request parsing and negotiation are gated by `api-json`); `hyper` and `serde-json-core` must be absent from `dnxpro` and `dnxtool` builds. `tokio` may appear only through hyper and only with the `sync` feature (`cargo tree -e features -i tokio`). `hyper-util`, `anyhow`, `tracing`, `clap`, any async runtime and the full `serde_json` crate are not allowed. `serde` traits/derive may be used only as the trait surface of `serde-json-core` inside `src/api`. The approved list is plan §4.3.
 - `core` reaches the database only through `storage` (`StorageApi`, the zone read API) and the network/clock only through `io`.
 - A crate-root module named `core` shadows the std `core` crate in `lib.rs`; write `::core::…` there.
 - Features are additive and bare-named (`server`, `tool`, `api`, `api-json`, `test-util`); none removes or changes a public item.
@@ -128,7 +128,7 @@ Rules are numbered continuously so reviews can cite them.
 
 ### JSON
 
-27. JSON exists only in `src/api/json.rs` behind feature `api-json`, implemented with the **`serde-json-core` crate** (https://github.com/rust-embedded-community/serde-json-core, `no_std` `serde-json` for constrained devices). Requests deserialize into typed DTOs with `from_slice_escaped`; responses are bounded `Value`s serialized with `to_slice`. The crate has no dynamic `Value` and no `deserialize_any` — do not add either by hand, and do not pull in the full `serde_json` crate. JSON never reaches storage, config or the control protocol. Internal data is binary Buffa protobuf; config is TOML.
+27. JSON request parsing exists only in `src/api/json.rs` behind feature `api-json`, implemented with the **`serde-json-core` crate** (https://github.com/rust-embedded-community/serde-json-core, `no_std` `serde-json` for constrained devices), which feature `api` links so serialization (including problem documents) also works in protobuf-only builds. Requests deserialize into typed DTOs with `from_slice_escaped`; responses are typed `Serialize` DTOs serialized with `to_slice`. The crate has no dynamic `Value` and no `deserialize_any` — do not add either by hand, and do not pull in the full `serde_json` crate. JSON never reaches storage, config or the control protocol. Internal data is binary Buffa protobuf; config is TOML.
 
 ### Reference projects
 

@@ -19,7 +19,9 @@ if ! command -v armv7l-linux-musleabihf-gcc >/dev/null 2>&1; then
   exit 1
 fi
 
-export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="--cfg io_uring_skip_arch_check"
+# force-unwind-tables=no matches .cargo/config.toml: the release profile
+# uses panic=abort, so unwinding never runs and the tables are dead weight.
+export CARGO_TARGET_ARMV7_UNKNOWN_LINUX_MUSLEABIHF_RUSTFLAGS="--cfg io_uring_skip_arch_check -C target-feature=+crt-static -C force-unwind-tables=no -C strip=symbols"
 if [ "$#" -gt 0 ]; then exec cargo "$@"; fi
 
 echo "==> cargo build --release --target armv7-unknown-linux-musleabihf"

@@ -15,7 +15,7 @@ available; the table below is the SBOM input.
 | `bytes` | 1.x | `src/api` | Body buffers for hyper. |
 | `hyper-util` | 0.1.x | `src/api` (current) | Tokio io/timer adapters for hyper. Rev3 target removes it (own executor, D-23). |
 | `tokio` | 1.x | `src/api` (current) | Runtime for hyper-serving tasks. Rev3 permits only the `sync` feature transitively via hyper; the own-executor migration removes the runtime dependency. |
-| `serde-json-core` | 0.7.x | `src/api`, feature `api-json` | JSON parse/serialize at the HTTP edge (rust-embedded-community `serde-json-core`). Typed DTOs only; no dynamic `Value`. |
+| `serde-json-core` | 0.7.x | `src/api`, feature `api` (parsing gated by `api-json`) | JSON parse/serialize at the HTTP edge (rust-embedded-community `serde-json-core`). Typed DTOs only; no dynamic `Value`. |
 | `serde` | 1.x | config (`toml`), JSON DTO traits | Derive for TOML config and `serde-json-core` DTOs. Never used for storage/control persistence (binary Buffa). |
 | `toml` | 0.9.x | `src/core` config | Configuration format (TOML only; no JSON config). |
 | `coordinode-lsm-tree` | 8.1.1 (MSRV 1.99; git `708fe5fd`, pinned) | `src/storage`, `dnxpro` only | **Critical storage engine** (decision D-20): LSM over `IoUringRawFs` (raw `io-uring` backend, `std` + `io-uring-raw` features, no `parallel`). Must not be removed or replaced without a superseding decision record. |

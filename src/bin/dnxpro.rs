@@ -43,7 +43,9 @@ fn now() -> String {
     use std::sync::OnceLock;
     static START: OnceLock<std::time::Instant> = OnceLock::new();
     let start = START.get_or_init(std::time::Instant::now);
-    format!("{:>8.3}s", start.elapsed().as_secs_f64())
+    let elapsed = start.elapsed();
+    // Integer formatting only: no float Display machinery in the daemon.
+    format!("{:>4}.{:03}s", elapsed.as_secs(), elapsed.subsec_millis())
 }
 
 use dnxpro::core::config::level_from;

@@ -209,7 +209,7 @@ Phase 1–3 must map each row to a real engine/runtime setting or to an applicat
 | Schema / wire for internal data | Buffa + `.proto`, binary only | Storage values and control protocol |
 | DNS wire codec | **Own minimal codec** in `src/core/codec.rs` | Bounded, allocation-aware, fuzzed. `hickory-proto` is used only as a **dev-dependency oracle** in tests (it pulls async runtime code) |
 | HTTP server | **hyper 1.x** (`http1` + `server` features only) with `http`, `http-body-util`, `bytes`; own tiny router | Correct, widely used HTTP/1 implementation (parsing, keep-alive, size limits, `Date`); no HTTP framework. hyper's `tokio` dependency (`sync` feature only) is accepted; the tokio runtime, `hyper-util` and tokio I/O features are forbidden. Measured: about +176 KB on x86-64 (`opt-level = "s"`, LTO) for a minimal http1 server plus the io-uring crate; ARM32 size is measured in Phase 1 |
-| HTTP edge JSON | **`serde-json-core` 0.7** (https://github.com/rust-embedded-community/serde-json-core) behind feature `api-json`: typed-DTO deserialization (`from_slice_escaped`) and bounded-`Value` serialization (`to_slice`) in `src/api/json.rs` | See D-3; never used outside `dnxapi`. The crate is `no_std`/allocation-light (no dynamic `Value`, no `deserialize_any` — requests are typed DTOs), integers parse directly into the target integer types (no float detour, u64 precision preserved), project MSRV 1.99 (§4.2). The full `serde_json` crate is not used |
+| HTTP edge JSON | **`serde-json-core` 0.7** (https://github.com/rust-embedded-community/serde-json-core), linked by feature `api` with request parsing behind `api-json`: typed-DTO deserialization (`from_slice_escaped`) and typed-DTO serialization (`to_slice`) in `src/api/json.rs` | See D-3; never used outside `dnxapi`. The crate is `no_std`/allocation-light (no dynamic `Value`, no `deserialize_any` — requests are typed DTOs), integers parse directly into the target integer types (no float detour, u64 precision preserved), project MSRV 1.99 (§4.2). The full `serde_json` crate is not used |
 | Config format | TOML, parsed once at startup/reload | No JSON config |
 | Key encoding | Custom Rust binary codec | Lexicographic order for DNS suffix scans |
 | Durability | Flush-on-commit (no WAL) | Atomic batch to memtable, then synchronous durable flush before acknowledgment; the engine manifest is the only bookkeeping. Requires the Phase 1/5 crash-atomicity verification gate |
@@ -239,8 +239,8 @@ rust-version = "1.99"          # required by the pinned coordinode-lsm-tree revi
 default = []
 server   = ["dep:coordinode-lsm-tree", "dep:buffa"]   # core + storage + io
 tool     = ["dep:buffa"]                              # CLI + control client
-api      = ["dep:buffa", "dep:hyper", "dep:http-body-util", "dep:bytes"]   # HTTP + control client
-api-json = ["api", "dep:serde-json-core"]            # JSON only at HTTP edge (src/api)
+api      = ["dep:buffa", "dep:hyper", "dep:http-body-util", "dep:bytes", "dep:serde-json-core"]   # HTTP + control client + JSON serialization
+api-json = ["api"]                                   # JSON request parsing at HTTP edge (src/api)
 metrics  = []                                         # extra counters, test builds first
 
 [[bin]]
@@ -267,7 +267,7 @@ libc     = "0.2"                                       # startup socket/bind/set
 hyper    = { version = "1", default-features = false, features = ["http1", "server"], optional = true }
 http-body-util = { version = "0.1", optional = true }
 bytes    = { version = "1", optional = true }
-serde-json-core = { version = "0.7", optional = true }  # src/api only, feature api-json (D-3)
+serde-json-core = { version = "0.7", default-features = false, optional = true }  # src/api only, feature api (parsing behind api-json, D-3)
 
 [profile.release]
 opt-level = "z"      # proven ≈1.1 MiB static binaries on target; revisit only with measurements
@@ -299,11 +299,11 @@ Rules: no Buffa JSON generation; do not enable Coordinode's `parallel` feature (
 | `buffa` | `src/proto` | Binary protobuf only |
 | `hyper` 1.x (`http1`, `server`), `http`, `http-body-util`, `bytes` and their transitive crates (`httparse`, `httpdate`, `itoa`, `pin-project-lite`, `smallvec`, `futures-core`, `atomic-waker`) | `src/api`, `dnxapi` only | No `http2`, no `client`; no `hyper-util` |
 | `tokio` with **only** the `sync` feature (transitive via hyper) | `dnxapi` only | CI check: `cargo tree -e features -i tokio` shows nothing but `sync`; no runtime, net, time or io features |
-| `serde-json-core` 0.7 | `src/api` only, feature `api-json` | HTTP-edge JSON (D-3); typed DTOs only (no dynamic `Value`/`deserialize_any` in the crate); `serde` traits/derive allowed only through this crate in `src/api` |
+| `serde-json-core` 0.7 | `src/api` only, feature `api` (parsing gated by `api-json`) | HTTP-edge JSON (D-3); typed DTOs only (no dynamic `Value`/`deserialize_any` in the crate); `serde` traits/derive allowed only through this crate in `src/api` |
 | `thiserror` | outside `src/io` | Compile-time derive (D-14) |
 | `hickory-proto` | dev-dependency only | Differential-test oracle |
 
-Forbidden: any tokio runtime or other async runtime (`async-std`, `smol`, `mio`), `hyper-util`, `anyhow`, `tracing`/`log`, the full `serde_json` crate, `clap`. `serde` itself may appear only as the trait surface of `serde-json-core` inside `src/api` (feature `api-json`). Every addition needs a decision record (size, license, ARM32 support, maintenance) and a clean `cargo deny` run.
+Forbidden: any tokio runtime or other async runtime (`async-std`, `smol`, `mio`), `hyper-util`, `anyhow`, `tracing`/`log`, the full `serde_json` crate, `clap`. `serde` itself may appear only as the trait surface of `serde-json-core` inside `src/api` (feature `api`). Every addition needs a decision record (size, license, ARM32 support, maintenance) and a clean `cargo deny` run.
 
 ---
 
@@ -504,7 +504,7 @@ dnxpro/
 │       ├── auth.rs             # bearer tokens, constant-time compare, scopes
 │       ├── handlers/           # status, records, rules, upstreams, cache, zones, config, query
 │       ├── dto.rs              # HTTP DTO <-> control-protocol mapping
-│       ├── json.rs             # JSON codec via serde-json-core (feature api-json)
+│       ├── json.rs             # JSON codec via serde-json-core (parsing: feature api-json)
 │       └── problem.rs          # RFC 9457 problem+json errors
 │
 ├── tests/
@@ -1189,8 +1189,8 @@ Errors use **RFC 9457 `application/problem+json`** with the stable control-proto
 
 ### 12.5 Content types and the JSON decision
 
-- `application/json` at the HTTP edge only, via **`serde-json-core`** (https://github.com/rust-embedded-community/serde-json-core) in `api/json.rs` behind feature `api-json` (decision D-3). Requests deserialize into typed DTOs with `from_slice_escaped` (the crate has no dynamic `Value` and no `deserialize_any`, so handlers define DTO structs per endpoint — a string-or-number field such as a query `type` is parsed by trying the string DTO then the numeric DTO); responses are built as bounded `Value`s and serialized with `to_slice` into a growing, capped buffer. The full `serde_json` crate is not used. It never reaches storage, config or the control protocol.
-- `application/x-protobuf` is also accepted/produced (same Buffa types as the control protocol) so tooling that wants zero JSON can have it. Building `dnxapi` without `api-json` yields a protobuf-only API.
+- `application/json` at the HTTP edge only, via **`serde-json-core`** (https://github.com/rust-embedded-community/serde-json-core) in `api/json.rs`, linked by feature `api` with request parsing behind `api-json` (decision D-3). Requests deserialize into typed DTOs with `from_slice_escaped` (the crate has no dynamic `Value` and no `deserialize_any`, so handlers define DTO structs per endpoint — a string-or-number field such as a query `type` is parsed by trying the string DTO then the numeric DTO); responses are typed `Serialize` DTOs serialized with `to_slice` into a growing, capped buffer. The full `serde_json` crate is not used. It never reaches storage, config or the control protocol.
+- `application/x-protobuf` is also accepted/produced (same Buffa types as the control protocol) so tooling that wants zero JSON can have it. Building `dnxapi` without `api-json` yields a protobuf-only API for requests (problem documents and health endpoints remain JSON).
 - JSON codec hardening (in `api/json.rs`, on top of `serde-json-core`, whose integers parse directly into the requested integer type so u64 counters survive without a float detour): nesting-depth limit (pre-scan, string-aware), string-token length limit, no floats into integer DTO fields, duplicate-key rejection (derived `Deserialize`), trailing-data rejection, fuzzed.
 
 ### 12.6 TLS and exposure
@@ -1736,7 +1736,7 @@ dnxpro is ready for first production deployment when:
 - the syscall-allowlist gate proves `dnxpro`, `dnxtool` and `dnxapi` perform all steady-state I/O through io_uring on ARM32/UBIFS, and LSM file operations are confirmed to use the raw ring backend;
 - release binaries are static ELF32 ARM (musl) with no `INTERP`/`NEEDED` entries, sizes recorded against the §3.4 budget, and the io_uring ABI check passes for the pinned `io-uring` version;
 - the forwarder, admin read cache, local data and rewrite engine meet their behavior suites, and no upstream answer is retained in RAM or on flash (test green); including the legacy-equivalence tests;
-- the Coordinode revision and Buffa generator are pinned; storage and control protocol are binary protobuf with no JSON/BSON; JSON exists only behind `api-json` at the HTTP edge, via `serde-json-core` (typed DTOs; the full `serde_json` crate is not used);
+- the Coordinode revision and Buffa generator are pinned; storage and control protocol are binary protobuf with no JSON/BSON; JSON parsing exists only behind `api-json` at the HTTP edge, via `serde-json-core` linked by `api` (typed DTOs; the full `serde_json` crate is not used);
 - the durable store and the RAM admin index are tested with the expected dataset (about 1,000 records) and the 10× envelope (10,000 records), with measured startup load time, atomic index swap and commit durability;
 - memory, queue and fd limits are measured and enforced; `dnxpro` ≤ 32 MiB and `dnxapi` ≤ 8 MiB RSS at peak test load, or the budgets are revised with evidence;
 - the database contains only DNS records and metadata (content-policy test green), commits are durable-before-acknowledgment, and recovery passes fault injection at every flush boundary, including rule-change atomicity;

@@ -3,7 +3,8 @@ info:
   title: dnxpro API
   description: >
     REST edge over the dnxpro binary control protocol. JSON is served by
-    serde-json-core behind the api-json feature; application/x-protobuf with
+    serde-json-core (request parsing behind the api-json feature);
+    application/x-protobuf with
     the control-protocol message types is also accepted and produced.
     Errors are RFC 9457 problem+json. Mutations return the new generation
     as an ETag header ("gen-N").

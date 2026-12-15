@@ -50,8 +50,9 @@ api     -> io, proto, hyper (HTTP edge only)
 - **`src/api`** — the hyper HTTP edge: bearer tokens (`token.rs`, salted
   SHA-256 hashes, constant-time compare, per-token rate limit), RFC 9457
   problem documents (`problem.rs`), and JSON via `serde-json-core`
-  (`json.rs`, feature `api-json` only). Protobuf content type is also
-  served, so a build without `api-json` is protobuf-only.
+  (`json.rs`; request parsing behind `api-json`, serialization always
+  linked by `api`). Protobuf content type is also served, so a build
+  without `api-json` is protobuf-only for requests.
 
 ## Query flow
 

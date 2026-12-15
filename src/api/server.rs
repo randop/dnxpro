@@ -39,7 +39,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinSet;
 
-use crate::api::json::{self, Value};
+use crate::api::json;
 use crate::api::problem::Problem;
 use crate::api::token::{AuthFailure, Identity, Scope, TokenStore};
 use crate::io::control_client::{self as control, PROTOCOL_VERSION};
@@ -315,11 +315,11 @@ struct Reply {
 }
 
 impl Reply {
-    fn json(status: u16, value: Value) -> Self {
+    fn json<T: serde::Serialize + ?Sized>(status: u16, value: &T) -> Self {
         Self {
             status,
             content_type: "application/json",
-            body: json::encode(&value).into_bytes(),
+            body: json::encode(value).into_bytes(),
             etag: None,
         }
     }
@@ -388,13 +388,10 @@ async fn handle_inner(
     if meta.path_is(&["healthz"]) && meta.method == Method::GET {
         return Ok(Reply::json(
             200,
-            Value::object(vec![
-                ("status".to_owned(), Value::string("ok")),
-                (
-                    "version".to_owned(),
-                    Value::string(env!("CARGO_PKG_VERSION")),
-                ),
-            ]),
+            &HealthResponseBody {
+                status: "ok",
+                version: env!("CARGO_PKG_VERSION"),
+            },
         ));
     }
     if meta.path_is(&["readyz"]) && meta.method == Method::GET {
@@ -404,7 +401,7 @@ async fn handle_inner(
         };
         return Ok(Reply::json(
             if ready { 200 } else { 503 },
-            Value::object(vec![("ready".to_owned(), Value::Bool(ready))]),
+            &ReadyResponseBody { ready },
         ));
     }
 
@@ -875,7 +872,7 @@ async fn dispatch(
 async fn status_reply(state: &State, representation: Representation) -> Result<Reply, Problem> {
     let response = control_call(state, request::Body::Status(Box::default())).await?;
     reply_from(response, representation, |body| match body {
-        response::Body::StatusResponse(status) => Ok(StatusDto::value(&status)),
+        response::Body::StatusResponse(status) => Ok(StatusResponseBody::from_status(&status)),
         _ => Err(Problem::internal(
             "control plane returned an unexpected status body",
         )),
@@ -885,43 +882,26 @@ async fn status_reply(state: &State, representation: Representation) -> Result<R
 async fn stats_reply(state: &State, representation: Representation) -> Result<Reply, Problem> {
     let response = control_call(state, request::Body::Stats(Box::default())).await?;
     reply_from(response, representation, |body| match body {
-        response::Body::Stats(stats) => Ok(Value::object(vec![
-            ("rss_bytes".to_owned(), Value::uint(stats.rss_bytes)),
-            (
-                "open_fds".to_owned(),
-                Value::uint(u64::from(stats.open_fds)),
-            ),
-            (
-                "counters".to_owned(),
-                Value::array(
-                    stats
-                        .counters
-                        .iter()
-                        .map(|counter| {
-                            Value::object(vec![
-                                ("name".to_owned(), Value::string(&counter.name)),
-                                ("value".to_owned(), Value::uint(counter.value)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
-            (
-                "latency".to_owned(),
-                Value::array(
-                    stats
-                        .latency
-                        .iter()
-                        .map(|bucket| {
-                            Value::object(vec![
-                                ("upper_micros".to_owned(), Value::uint(bucket.upper_micros)),
-                                ("count".to_owned(), Value::uint(bucket.count)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            ),
-        ])),
+        response::Body::Stats(stats) => Ok(StatsResponseBody {
+            rss_bytes: stats.rss_bytes,
+            open_fds: stats.open_fds,
+            counters: stats
+                .counters
+                .iter()
+                .map(|counter| CounterResponseBody {
+                    name: counter.name.clone(),
+                    value: counter.value,
+                })
+                .collect(),
+            latency: stats
+                .latency
+                .iter()
+                .map(|bucket| LatencyBucketResponseBody {
+                    upper_micros: bucket.upper_micros,
+                    count: bucket.count,
+                })
+                .collect(),
+        }),
         _ => Err(Problem::internal(
             "control plane returned an unexpected stats body",
         )),
@@ -944,30 +924,15 @@ async fn query_reply(
     }
     let response = control_call(state, request::Body::Query(Box::new(query))).await?;
     reply_from(response, representation, |body| match body {
-        response::Body::Query(query) => Ok(Value::object(vec![
-            ("rcode".to_owned(), Value::uint(u64::from(query.rcode))),
-            (
-                "answers".to_owned(),
-                Value::array(query.answers.iter().map(record_value).collect()),
-            ),
-            (
-                "authority".to_owned(),
-                Value::array(query.authority.iter().map(record_value).collect()),
-            ),
-            (
-                "additional".to_owned(),
-                Value::array(query.additional.iter().map(record_value).collect()),
-            ),
-            ("source".to_owned(), Value::string(&query.source)),
-            (
-                "elapsed_micros".to_owned(),
-                Value::uint(query.elapsed_micros),
-            ),
-            (
-                "trace".to_owned(),
-                Value::array(query.trace.iter().map(Value::string).collect()),
-            ),
-        ])),
+        response::Body::Query(query) => Ok(QueryResponseBody {
+            rcode: query.rcode,
+            answers: query.answers.iter().map(record_body).collect(),
+            authority: query.authority.iter().map(record_body).collect(),
+            additional: query.additional.iter().map(record_body).collect(),
+            source: query.source.clone(),
+            elapsed_micros: query.elapsed_micros,
+            trace: query.trace.clone(),
+        }),
         _ => Err(Problem::internal(
             "control plane returned an unexpected query body",
         )),
@@ -1007,16 +972,13 @@ async fn cache_reply(
     reply_from_generation(response, representation, |body| match body {
         response::Body::Cache(cache) => Ok((
             cache.generation,
-            Value::object(vec![
-                ("bytes".to_owned(), Value::uint(cache.bytes)),
-                ("records".to_owned(), Value::uint(u64::from(cache.records))),
-                ("zones".to_owned(), Value::uint(u64::from(cache.zones))),
-                ("generation".to_owned(), Value::uint(cache.generation)),
-                (
-                    "entries".to_owned(),
-                    Value::array(cache.entries.iter().map(record_value).collect()),
-                ),
-            ]),
+            CacheResponseBody {
+                bytes: cache.bytes,
+                records: cache.records,
+                zones: cache.zones,
+                generation: cache.generation,
+                entries: cache.entries.iter().map(record_body).collect(),
+            },
         )),
         _ => Err(Problem::internal(
             "control plane returned an unexpected cache body",
@@ -1069,21 +1031,18 @@ async fn zones_reply(
                     .zones
                     .first()
                     .ok_or_else(|| Problem::not_found("zone not found"))?;
-                return Ok((generation, ZoneDto::value(first)));
+                return Ok((
+                    generation,
+                    ZoneReplyBody::Single(ZoneResponseBody::from_zone(first)),
+                ));
             }
             Ok((
                 generation,
-                Value::object(vec![
-                    (
-                        "zones".to_owned(),
-                        Value::array(zone.zones.iter().map(ZoneDto::value).collect()),
-                    ),
-                    (
-                        "next_cursor".to_owned(),
-                        Value::string(hex_encode(&zone.next_cursor)),
-                    ),
-                    ("generation".to_owned(), Value::uint(generation)),
-                ]),
+                ZoneReplyBody::List(ZoneListResponseBody {
+                    zones: zone.zones.iter().map(ZoneResponseBody::from_zone).collect(),
+                    next_cursor: hex_encode(&zone.next_cursor),
+                    generation,
+                }),
             ))
         }
         _ => Err(Problem::internal(
@@ -1128,13 +1087,10 @@ async fn zone_add(
     reply_from_generation(response, representation, |body| match body {
         response::Body::Zone(zone) => Ok((
             zone.generation,
-            Value::object(vec![
-                (
-                    "zones".to_owned(),
-                    Value::array(zone.zones.iter().map(ZoneDto::value).collect()),
-                ),
-                ("generation".to_owned(), Value::uint(zone.generation)),
-            ]),
+            ZoneAddResponseBody {
+                zones: zone.zones.iter().map(ZoneResponseBody::from_zone).collect(),
+                generation: zone.generation,
+            },
         )),
         _ => Err(Problem::internal(
             "control plane returned an unexpected zone body",
@@ -1163,10 +1119,9 @@ async fn zone_delete(
     reply_from_generation(response, representation, |body| match body {
         response::Body::Zone(zone) => Ok((
             zone.generation,
-            Value::object(vec![(
-                "generation".to_owned(),
-                Value::uint(zone.generation),
-            )]),
+            GenerationResponseBody {
+                generation: zone.generation,
+            },
         )),
         _ => Err(Problem::internal(
             "control plane returned an unexpected zone body",
@@ -1213,17 +1168,11 @@ async fn records_list(
     reply_from_generation(response, representation, |body| match body {
         response::Body::Record(records) => Ok((
             records.generation,
-            Value::object(vec![
-                (
-                    "records".to_owned(),
-                    Value::array(records.records.iter().map(record_value).collect()),
-                ),
-                (
-                    "next_cursor".to_owned(),
-                    Value::string(hex_encode(&records.next_cursor)),
-                ),
-                ("generation".to_owned(), Value::uint(records.generation)),
-            ]),
+            RecordsResponseBody {
+                records: records.records.iter().map(record_body).collect(),
+                next_cursor: hex_encode(&records.next_cursor),
+                generation: records.generation,
+            },
         )),
         _ => Err(Problem::internal(
             "control plane returned an unexpected record body",
@@ -1327,22 +1276,19 @@ async fn record_reply(
                         .records
                         .first()
                         .ok_or_else(|| Problem::not_found("record not found"))?;
-                    Ok((generation, record_value(record)))
+                    Ok((generation, RecordReplyBody::Single(record_body(record))))
                 }
                 "PUT" => Ok((
                     generation,
-                    Value::object(vec![
-                        (
-                            "records".to_owned(),
-                            Value::array(records.records.iter().map(record_value).collect()),
-                        ),
-                        ("generation".to_owned(), Value::uint(generation)),
-                        ("etag".to_owned(), Value::string(etag)),
-                    ]),
+                    RecordReplyBody::Put(RecordPutResponseBody {
+                        records: records.records.iter().map(record_body).collect(),
+                        generation,
+                        etag,
+                    }),
                 )),
                 _ => Ok((
                     generation,
-                    Value::object(vec![("generation".to_owned(), Value::uint(generation))]),
+                    RecordReplyBody::Generation(GenerationResponseBody { generation }),
                 )),
             }
         }
@@ -1386,15 +1332,12 @@ async fn upstreams_reply(
                     .iter()
                     .find(|upstream| upstream.address == id)
                     .ok_or_else(|| Problem::not_found("upstream not found"))?;
-                return Ok(upstream_value(upstream));
+                return Ok(UpstreamReplyBody::Single(upstream_body(upstream)));
             }
-            Ok(Value::object(vec![
-                ("mode".to_owned(), Value::string(&upstreams.mode)),
-                (
-                    "upstreams".to_owned(),
-                    Value::array(upstreams.upstreams.iter().map(upstream_value).collect()),
-                ),
-            ]))
+            Ok(UpstreamReplyBody::List(UpstreamsResponseBody {
+                mode: upstreams.mode.clone(),
+                upstreams: upstreams.upstreams.iter().map(upstream_body).collect(),
+            }))
         }
         _ => Err(Problem::internal(
             "control plane returned an unexpected upstream body",
@@ -1412,13 +1355,10 @@ async fn config_reload(state: &State, representation: Representation) -> Result<
     )
     .await?;
     reply_from(response, representation, |body| match body {
-        response::Body::Config(config) => Ok(Value::object(vec![
-            (
-                "warnings".to_owned(),
-                Value::array(config.warnings.iter().map(Value::string).collect()),
-            ),
-            ("toml".to_owned(), Value::string(&config.toml)),
-        ])),
+        response::Body::Config(config) => Ok(ConfigResponseBody {
+            warnings: config.warnings.clone(),
+            toml: config.toml.clone(),
+        }),
         _ => Err(Problem::internal(
             "control plane returned an unexpected config body",
         )),
@@ -1441,16 +1381,13 @@ async fn storage_reply(
     reply_from_generation(response, representation, |body| match body {
         response::Body::Storage(storage) => Ok((
             storage.generation,
-            Value::object(vec![
-                ("generation".to_owned(), Value::uint(storage.generation)),
-                ("records".to_owned(), Value::uint(storage.records)),
-                ("zones".to_owned(), Value::uint(storage.zones)),
-                (
-                    "snapshot_bytes".to_owned(),
-                    Value::uint(storage.snapshot_bytes),
-                ),
-                ("message".to_owned(), Value::string(&storage.message)),
-            ]),
+            StorageResponseBody {
+                generation: storage.generation,
+                records: storage.records,
+                zones: storage.zones,
+                snapshot_bytes: storage.snapshot_bytes,
+                message: storage.message.clone(),
+            },
         )),
         _ => Err(Problem::internal(
             "control plane returned an unexpected storage body",
@@ -1462,101 +1399,267 @@ async fn storage_reply(
 // DTOs and conversion
 // ---------------------------------------------------------------------------
 
-struct StatusDto;
+/// Response DTOs, serialized by `json::encode`. Field order is the wire
+/// order; field names match the OpenAPI contract.
 
-impl StatusDto {
-    fn value(status: &pb::StatusResponse) -> Value {
-        Value::object(vec![
-            ("version".to_owned(), Value::string(&status.version)),
-            ("engine".to_owned(), Value::string(&status.engine)),
-            (
-                "io_uring_tier".to_owned(),
-                Value::string(&status.io_uring_tier),
-            ),
-            ("ready".to_owned(), Value::Bool(status.ready)),
-            (
-                "uptime_seconds".to_owned(),
-                Value::uint(status.uptime_seconds),
-            ),
-            (
-                "storage_generation".to_owned(),
-                Value::uint(status.storage_generation),
-            ),
-            (
-                "record_count".to_owned(),
-                Value::uint(u64::from(status.record_count)),
-            ),
-            (
-                "zone_count".to_owned(),
-                Value::uint(u64::from(status.zone_count)),
-            ),
-            (
-                "listeners".to_owned(),
-                Value::array(status.listeners.iter().map(Value::string).collect()),
-            ),
-            (
-                "upstreams".to_owned(),
-                Value::array(status.upstreams.iter().map(upstream_value).collect()),
-            ),
-            ("index_bytes".to_owned(), Value::uint(status.index_bytes)),
-            (
-                "forward_mode".to_owned(),
-                Value::string(&status.forward_mode),
-            ),
-        ])
-    }
+#[derive(Debug, serde::Serialize)]
+struct HealthResponseBody {
+    status: &'static str,
+    version: &'static str,
 }
 
-struct ZoneDto;
-
-impl ZoneDto {
-    fn value(zone: &pb::Zone) -> Value {
-        Value::object(vec![
-            ("apex".to_owned(), Value::string(&zone.apex)),
-            ("class".to_owned(), Value::uint(u64::from(zone.class))),
-            ("serial".to_owned(), Value::uint(u64::from(zone.serial))),
-            ("authoritative".to_owned(), Value::Bool(zone.authoritative)),
-            ("record_count".to_owned(), Value::uint(zone.record_count)),
-        ])
-    }
+#[derive(Debug, serde::Serialize)]
+struct ReadyResponseBody {
+    ready: bool,
 }
 
-fn record_value(record: &pb::Record) -> Value {
+#[derive(Debug, serde::Serialize)]
+struct CounterResponseBody {
+    name: String,
+    value: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct LatencyBucketResponseBody {
+    upper_micros: u64,
+    count: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct StatsResponseBody {
+    rss_bytes: u64,
+    open_fds: u32,
+    counters: Vec<CounterResponseBody>,
+    latency: Vec<LatencyBucketResponseBody>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct RecordResponseBody {
+    name: String,
+    #[serde(rename = "type")]
+    rtype: u32,
+    type_name: String,
+    class: u32,
+    ttl: u32,
+    rdata: Vec<String>,
+}
+
+fn record_body(record: &pb::Record) -> RecordResponseBody {
     let qtype = u16::try_from(record.rtype).unwrap_or(0);
-    Value::object(vec![
-        ("name".to_owned(), Value::string(&record.name)),
-        ("type".to_owned(), Value::uint(u64::from(record.rtype))),
-        (
-            "type_name".to_owned(),
-            Value::string(codec::type_to_str(qtype)),
-        ),
-        ("class".to_owned(), Value::uint(u64::from(record.class))),
-        ("ttl".to_owned(), Value::uint(u64::from(record.ttl))),
-        (
-            "rdata".to_owned(),
-            Value::array(record.rdata.iter().map(Value::string).collect()),
-        ),
-    ])
+    RecordResponseBody {
+        name: record.name.clone(),
+        rtype: record.rtype,
+        type_name: codec::type_to_str(qtype),
+        class: record.class,
+        ttl: record.ttl,
+        rdata: record.rdata.clone(),
+    }
 }
 
-fn upstream_value(upstream: &pb::UpstreamInfo) -> Value {
-    Value::object(vec![
-        ("address".to_owned(), Value::string(&upstream.address)),
-        ("healthy".to_owned(), Value::Bool(upstream.healthy)),
-        (
-            "consecutive_failures".to_owned(),
-            Value::uint(u64::from(upstream.consecutive_failures)),
-        ),
-        ("queries".to_owned(), Value::uint(upstream.queries)),
-        ("timeouts".to_owned(), Value::uint(upstream.timeouts)),
-        ("failures".to_owned(), Value::uint(upstream.failures)),
-    ])
+#[derive(Debug, serde::Serialize)]
+struct QueryResponseBody {
+    rcode: u32,
+    answers: Vec<RecordResponseBody>,
+    authority: Vec<RecordResponseBody>,
+    additional: Vec<RecordResponseBody>,
+    source: String,
+    elapsed_micros: u64,
+    trace: Vec<String>,
 }
 
-fn reply_from(
+#[derive(Debug, serde::Serialize)]
+struct CacheResponseBody {
+    bytes: u64,
+    records: u32,
+    zones: u32,
+    generation: u64,
+    entries: Vec<RecordResponseBody>,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ZoneResponseBody {
+    apex: String,
+    class: u32,
+    serial: u32,
+    authoritative: bool,
+    record_count: u64,
+}
+
+impl ZoneResponseBody {
+    fn from_zone(zone: &pb::Zone) -> Self {
+        Self {
+            apex: zone.apex.clone(),
+            class: zone.class,
+            serial: zone.serial,
+            authoritative: zone.authoritative,
+            record_count: zone.record_count,
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ZoneListResponseBody {
+    zones: Vec<ZoneResponseBody>,
+    next_cursor: String,
+    generation: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ZoneAddResponseBody {
+    zones: Vec<ZoneResponseBody>,
+    generation: u64,
+}
+
+/// Zone show (single zone) and zone list have different shapes.
+#[derive(Debug)]
+enum ZoneReplyBody {
+    Single(ZoneResponseBody),
+    List(ZoneListResponseBody),
+}
+
+impl serde::Serialize for ZoneReplyBody {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Single(body) => body.serialize(serializer),
+            Self::List(body) => body.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct GenerationResponseBody {
+    generation: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct RecordsResponseBody {
+    records: Vec<RecordResponseBody>,
+    next_cursor: String,
+    generation: u64,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct RecordPutResponseBody {
+    records: Vec<RecordResponseBody>,
+    generation: u64,
+    etag: String,
+}
+
+/// Record get, put and delete have different response shapes.
+#[derive(Debug)]
+enum RecordReplyBody {
+    Single(RecordResponseBody),
+    Put(RecordPutResponseBody),
+    Generation(GenerationResponseBody),
+}
+
+impl serde::Serialize for RecordReplyBody {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Single(body) => body.serialize(serializer),
+            Self::Put(body) => body.serialize(serializer),
+            Self::Generation(body) => body.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct UpstreamResponseBody {
+    address: String,
+    healthy: bool,
+    consecutive_failures: u32,
+    queries: u64,
+    timeouts: u64,
+    failures: u64,
+}
+
+fn upstream_body(upstream: &pb::UpstreamInfo) -> UpstreamResponseBody {
+    UpstreamResponseBody {
+        address: upstream.address.clone(),
+        healthy: upstream.healthy,
+        consecutive_failures: upstream.consecutive_failures,
+        queries: upstream.queries,
+        timeouts: upstream.timeouts,
+        failures: upstream.failures,
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct UpstreamsResponseBody {
+    mode: String,
+    upstreams: Vec<UpstreamResponseBody>,
+}
+
+/// Upstream health (single upstream) and list have different shapes.
+#[derive(Debug)]
+enum UpstreamReplyBody {
+    Single(UpstreamResponseBody),
+    List(UpstreamsResponseBody),
+}
+
+impl serde::Serialize for UpstreamReplyBody {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Single(body) => body.serialize(serializer),
+            Self::List(body) => body.serialize(serializer),
+        }
+    }
+}
+
+#[derive(Debug, serde::Serialize)]
+struct ConfigResponseBody {
+    warnings: Vec<String>,
+    toml: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct StorageResponseBody {
+    generation: u64,
+    records: u64,
+    zones: u64,
+    snapshot_bytes: u64,
+    message: String,
+}
+
+#[derive(Debug, serde::Serialize)]
+struct StatusResponseBody {
+    version: String,
+    engine: String,
+    io_uring_tier: String,
+    ready: bool,
+    uptime_seconds: u64,
+    storage_generation: u64,
+    record_count: u32,
+    zone_count: u32,
+    listeners: Vec<String>,
+    upstreams: Vec<UpstreamResponseBody>,
+    index_bytes: u64,
+    forward_mode: String,
+}
+
+impl StatusResponseBody {
+    fn from_status(status: &pb::StatusResponse) -> Self {
+        Self {
+            version: status.version.clone(),
+            engine: status.engine.clone(),
+            io_uring_tier: status.io_uring_tier.clone(),
+            ready: status.ready,
+            uptime_seconds: status.uptime_seconds,
+            storage_generation: status.storage_generation,
+            record_count: status.record_count,
+            zone_count: status.zone_count,
+            listeners: status.listeners.clone(),
+            upstreams: status.upstreams.iter().map(upstream_body).collect(),
+            index_bytes: status.index_bytes,
+            forward_mode: status.forward_mode.clone(),
+        }
+    }
+}
+
+fn reply_from<T: serde::Serialize>(
     response: pb::Response,
     representation: Representation,
-    json_body: impl FnOnce(response::Body) -> Result<Value, Problem>,
+    json_body: impl FnOnce(response::Body) -> Result<T, Problem>,
 ) -> Result<Reply, Problem> {
     if representation == Representation::Protobuf {
         return Ok(Reply::proto(200, response.encode_to_vec()));
@@ -1564,13 +1667,14 @@ fn reply_from(
     let body = response
         .body
         .ok_or_else(|| Problem::internal("control plane returned no body"))?;
-    Ok(Reply::json(200, json_body(body)?))
+    let value = json_body(body)?;
+    Ok(Reply::json(200, &value))
 }
 
-fn reply_from_generation(
+fn reply_from_generation<T: serde::Serialize>(
     response: pb::Response,
     representation: Representation,
-    json_body: impl FnOnce(response::Body) -> Result<(u64, Value), Problem>,
+    json_body: impl FnOnce(response::Body) -> Result<(u64, T), Problem>,
 ) -> Result<Reply, Problem> {
     if representation == Representation::Protobuf {
         let generation = match response.body.as_ref() {
@@ -1586,7 +1690,7 @@ fn reply_from_generation(
         .body
         .ok_or_else(|| Problem::internal("control plane returned no body"))?;
     let (generation, value) = json_body(body)?;
-    Ok(Reply::json(200, value).with_etag(generation))
+    Ok(Reply::json(200, &value).with_etag(generation))
 }
 
 fn decode_proto<T: buffa::Message + Default>(body: &[u8]) -> Result<T, Problem> {
@@ -1819,8 +1923,8 @@ mod tests {
             }))),
             ..Default::default()
         };
-        let reply =
-            reply_from_generation(r, Representation::Protobuf, |_| unreachable!()).expect("reply");
+        let reply = reply_from_generation::<()>(r, Representation::Protobuf, |_| unreachable!())
+            .expect("reply");
         assert_eq!(into_http(reply).headers()["etag"], "\"gen-7\"");
     }
     #[test]

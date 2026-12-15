@@ -16,11 +16,12 @@ api = [
     "dep:http-body-util",
     "dep:hyper",
     "dep:hyper-util",
+    "dep:serde-json-core",
     "dep:sha2",
     "dep:subtle",
     "dep:tokio",
 ]
-api-json = ["api", "dep:serde-json-core"]
+api-json = ["api"]
 test-util = []
 
 [[bin]]
@@ -57,7 +58,7 @@ bytes = { version = "1", optional = true }
 http-body-util = { version = "0.1", optional = true }
 hyper = { version = "1", features = ["http1", "server"], optional = true }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"], optional = true }
-serde-json-core = { version = "0.7", optional = true }
+serde-json-core = { version = "0.7", default-features = false, optional = true }
 sha2 = { version = "0.10", optional = true }
 subtle = { version = "2", optional = true }
 tokio = { version = "1", features = [
@@ -83,11 +84,18 @@ tempfile = "3"
 
 [profile.release]
 opt-level = "z"
-overflow-checks = true
+overflow-checks = false
 lto = "fat"
 codegen-units = 1
 panic = "abort"
 strip = true
+
+# The daemon's own hot paths (codec, pipeline, forwarding, storage glue)
+# are latency-critical on the single Cortex-A7 core; at the global
+# opt-level "z" they run ~40% slower for a ~5% size saving (measured).
+# Dependencies (notably the LSM engine) stay at "z" for size.
+[profile.release.package.dnxpro]
+opt-level = "s"
 
 [profile.dev]
 debug = 1

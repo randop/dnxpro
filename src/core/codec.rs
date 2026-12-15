@@ -839,23 +839,30 @@ impl Writer {
 
     fn name(&mut self, name: &Name) {
         // Find the longest suffix that has already been written, so the
-        // pointer points backwards and covers the most labels.
+        // pointer points backwards and covers the most labels. Suffixes are
+        // compared in a stack buffer (a valid Name's wire form fits in
+        // MAX_NAME_BYTES), so lookups never allocate; an owned copy is made
+        // only when a new suffix is inserted.
         let labels = name.labels();
+        let mut buffer = [0u8; MAX_NAME_BYTES + 1];
         let mut best: Option<(usize, u16)> = None;
         for index in 0..labels.len() {
-            let suffix = encode_labels(&labels[index..]);
-            if let Some(&offset) = self.compression.get(&suffix) {
-                best = Some((index, offset));
-                break;
+            let len = encode_labels_into(&labels[index..], &mut buffer);
+            if let Some(suffix) = buffer.get(..len) {
+                if let Some(&offset) = self.compression.get(suffix) {
+                    best = Some((index, offset));
+                    break;
+                }
             }
         }
         let split = best.map_or(labels.len(), |(index, _)| index);
         for index in 0..split {
             let offset = u16::try_from(self.bytes.len()).unwrap_or(0);
             if best.is_none() && offset < 0x4000 {
-                self.compression
-                    .entry(encode_labels(&labels[index..]))
-                    .or_insert(offset);
+                let len = encode_labels_into(&labels[index..], &mut buffer);
+                if let Some(suffix) = buffer.get(..len) {
+                    self.compression.entry(suffix.to_vec()).or_insert(offset);
+                }
             }
             let label = &labels[index];
             self.u8(u8::try_from(label.len()).unwrap_or(63));
@@ -952,14 +959,28 @@ impl Writer {
     }
 }
 
-fn encode_labels(labels: &[Vec<u8>]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(1 + labels.iter().map(|l| l.len() + 1).sum::<usize>());
+/// Write the length-prefixed encoding of `labels` (with trailing zero)
+/// into `out`, returning the encoded length. If the encoding does not fit
+/// it is truncated and the returned length exceeds `out.len()`; callers
+/// must check before slicing. All `Name` values fit in `MAX_NAME_BYTES`.
+fn encode_labels_into(labels: &[Vec<u8>], out: &mut [u8]) -> usize {
+    let mut pos = 0usize;
     for label in labels {
-        out.push(u8::try_from(label.len()).unwrap_or(63));
-        out.extend_from_slice(label);
+        if let Some(slot) = out.get_mut(pos) {
+            *slot = u8::try_from(label.len()).unwrap_or(63);
+        }
+        pos = pos.saturating_add(1);
+        for &byte in label {
+            if let Some(slot) = out.get_mut(pos) {
+                *slot = byte;
+            }
+            pos = pos.saturating_add(1);
+        }
     }
-    out.push(0);
-    out
+    if let Some(slot) = out.get_mut(pos) {
+        *slot = 0;
+    }
+    pos.saturating_add(1)
 }
 
 // ---------------------------------------------------------------------------

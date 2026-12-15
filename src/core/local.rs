@@ -7,9 +7,11 @@
 //! Upstream answers cannot enter this type: every constructor takes the
 //! durable dataset or startup configuration, never a parsed DNS message.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::ops::Bound;
 
 use crate::core::codec::{self, Name, Rdata, Record};
 use crate::core::config::{AddressConfig, Config};
@@ -279,9 +281,10 @@ impl LocalIndex {
         }
 
         // 3. Admin RRsets, including a bounded local CNAME chain.
+        let zone_rule = self.matching_zone(name);
         let admin = self.admin_answer(name, qtype);
         if !admin.is_empty() {
-            let zone = self.matching_zone(name).map(|rule| rule.apex_text.clone());
+            let zone = zone_rule.map(|rule| rule.apex_text.clone());
             return LocalLookup::Answer(LocalAnswer {
                 soa: None,
                 records: admin,
@@ -333,7 +336,7 @@ impl LocalIndex {
         }
 
         // 5. Zone policy for a miss.
-        if let Some(zone) = self.matching_zone(name) {
+        if let Some(zone) = zone_rule {
             if !zone.authoritative {
                 return LocalLookup::Forward;
             }
@@ -341,12 +344,12 @@ impl LocalIndex {
             let exists = zone.apex.label_count() == name.label_count()
                 || self
                     .records
-                    .range(prefix.clone()..)
+                    .range::<Vec<u8>, _>((Bound::Included(&prefix), Bound::Unbounded))
                     .next()
                     .is_some_and(|(k, _)| k.starts_with(&prefix))
                 || self
                     .hosts
-                    .range(text.clone()..)
+                    .range::<Vec<u8>, _>((Bound::Included(&text), Bound::Unbounded))
                     .next()
                     .is_some_and(|(k, _)| k.starts_with(&text));
             let soa = if exists {
@@ -370,17 +373,19 @@ impl LocalIndex {
 
     fn admin_answer(&self, name: &Name, qtype: u16) -> Vec<Record> {
         let mut records = Vec::new();
-        let mut current = name.clone();
+        // Borrowed until a CNAME actually redirects the chain.
+        let mut current = Cow::Borrowed(name);
         let mut seen = BTreeSet::new();
         for _ in 0..8 {
             let mut prefix = owner_prefix(&current);
             prefix.push(0);
-            if !seen.insert(prefix.clone()) {
+            if seen.contains(&prefix) {
                 break;
             }
+            seen.insert(prefix.clone());
             let at_node = self
                 .records
-                .range(prefix.clone()..)
+                .range::<Vec<u8>, _>((Bound::Included(&prefix), Bound::Unbounded))
                 .take_while(|(k, _)| k.starts_with(&prefix))
                 .map(|(_, rr)| rr)
                 .collect::<Vec<_>>();
@@ -434,7 +439,7 @@ impl LocalIndex {
             if let Some(record) = stored_record(&current, cname, rdata) {
                 records.push(record);
             }
-            current = target;
+            current = Cow::Owned(target);
         }
         records
     }

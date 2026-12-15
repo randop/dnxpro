@@ -5,6 +5,7 @@
 //! handlers. The control protocol's [`StatusCode`] is the single source of
 //! truth; the API never invents a different error taxonomy.
 
+use crate::api::json;
 use crate::proto::control::StatusCode;
 
 /// An HTTP problem response.
@@ -144,39 +145,30 @@ impl Problem {
     /// Serialize the problem document.
     #[must_use]
     pub fn body(&self) -> Vec<u8> {
-        let mut out = String::with_capacity(128 + self.detail.len());
-        out.push_str("{\"type\":\"https://dnxpro.dev/problems/");
-        out.push_str(&self.code.to_ascii_lowercase().replace('_', "-"));
-        out.push_str("\",\"title\":");
-        escape_json(self.title, &mut out);
-        out.push_str(",\"status\":");
-        out.push_str(&self.status.to_string());
-        out.push_str(",\"detail\":");
-        escape_json(&self.detail, &mut out);
-        out.push_str(",\"code\":");
-        escape_json(self.code, &mut out);
-        out.push('}');
-        out.into_bytes()
+        let kind = format!(
+            "https://dnxpro.dev/problems/{}",
+            self.code.to_ascii_lowercase().replace('_', "-")
+        );
+        let body = ProblemBody {
+            kind: &kind,
+            title: self.title,
+            status: self.status,
+            detail: &self.detail,
+            code: self.code,
+        };
+        json::encode(&body).into_bytes()
     }
 }
 
-fn escape_json(text: &str, out: &mut String) {
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            character if u32::from(character) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", u32::from(character));
-            }
-            character => out.push(character),
-        }
-    }
-    out.push('"');
+/// Wire shape of a problem document, in field order.
+#[derive(serde::Serialize)]
+struct ProblemBody<'a> {
+    #[serde(rename = "type")]
+    kind: &'a str,
+    title: &'a str,
+    status: u16,
+    detail: &'a str,
+    code: &'a str,
 }
 
 impl std::fmt::Display for Problem {

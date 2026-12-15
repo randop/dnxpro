@@ -1,18 +1,20 @@
 //! JSON codec for the HTTP edge, built on `serde-json-core`.
 //!
-//! JSON exists only here, behind feature `api-json`: the daemon, the storage
-//! engine and the control protocol never see it. Parsing and serialization are
-//! delegated to [`serde_json_core`] (the `no_std`, allocation-light
-//! `serde-json` for constrained devices); this module adds the dnxpro bounds
-//! on top (nesting depth, string/array/object limits, duplicate-key and
-//! float rejection) and the small dynamic [`Value`] type the handlers build
-//! responses with. `serde-json-core` has no dynamic `Value` and no
-//! `deserialize_any`, so requests are parsed into typed DTOs with
-//! [`from_slice`] and responses are built as `Value`s and serialized.
+//! The daemon, the storage engine and the control protocol never see JSON.
+//! Parsing and serialization are delegated to [`serde_json_core`] (the
+//! `no_std`, allocation-light `serde-json` for constrained devices); this
+//! module adds the dnxpro bounds on top (nesting depth, string/array/object
+//! limits, number digits) in a pre-scan. `serde-json-core` has no dynamic
+//! `Value` and no `deserialize_any`, so requests are parsed into typed DTOs
+//! with [`from_slice`] and responses are built as typed `Serialize` DTOs in
+//! `server.rs` and serialized with [`encode`].
 //!
-//! A build without `api-json` compiles this module with parsing disabled and
-//! a minimal manual encoder, so the protobuf-only API keeps working; the
-//! server rejects JSON media types in that build before reaching this code.
+//! Serialization is always available in `api` builds: error documents
+//! (`problem.rs`) and the health endpoints are JSON even in protobuf-only
+//! builds. Only request parsing — and with it `application/json` request
+//! and response negotiation in `server.rs` — is gated by the `api-json`
+//! feature; a build without it rejects JSON media types before reaching
+//! the parser.
 
 use std::fmt;
 
@@ -28,136 +30,7 @@ pub const MAX_OBJECT_MEMBERS: usize = 64;
 pub const MAX_ARRAY_ITEMS: usize = 1024;
 /// Largest serialized document this codec will produce, in bytes. Callers
 /// (the HTTP server) enforce a tighter 256 KiB response cap on top.
-#[cfg(feature = "api-json")]
 const MAX_ENCODED: usize = 1024 * 1024;
-
-/// A JSON value.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Value {
-    /// `null`.
-    Null,
-    /// `true` or `false`.
-    Bool(bool),
-    /// A validated decimal integer.
-    Number(String),
-    /// A string with processed escapes.
-    String(String),
-    /// An ordered array.
-    Array(Vec<Value>),
-    /// Ordered object members. Duplicate keys never occur.
-    Object(Vec<(String, Value)>),
-}
-
-impl Value {
-    /// Construct an unsigned number.
-    #[must_use]
-    pub fn uint(value: u64) -> Self {
-        Self::Number(value.to_string())
-    }
-
-    /// Construct a signed number.
-    #[must_use]
-    pub fn int(value: i64) -> Self {
-        Self::Number(value.to_string())
-    }
-
-    /// Construct a string value.
-    #[must_use]
-    pub fn string(value: impl Into<String>) -> Self {
-        Self::String(value.into())
-    }
-
-    /// Construct an array value.
-    #[must_use]
-    pub fn array(values: Vec<Self>) -> Self {
-        Self::Array(values)
-    }
-
-    /// Construct an object value.
-    #[must_use]
-    pub fn object(values: Vec<(String, Self)>) -> Self {
-        Self::Object(values)
-    }
-
-    /// Read a member of an object.
-    #[must_use]
-    pub fn get(&self, key: &str) -> Option<&Self> {
-        match self {
-            Self::Object(members) => members
-                .iter()
-                .find(|(name, _)| name == key)
-                .map(|(_, value)| value),
-            _ => None,
-        }
-    }
-
-    /// Borrow a string.
-    #[must_use]
-    pub fn as_str(&self) -> Option<&str> {
-        match self {
-            Self::String(value) => Some(value),
-            _ => None,
-        }
-    }
-
-    /// Borrow a boolean.
-    #[must_use]
-    pub fn as_bool(&self) -> Option<bool> {
-        match self {
-            Self::Bool(value) => Some(*value),
-            _ => None,
-        }
-    }
-
-    /// Read a non-negative integer.
-    #[must_use]
-    pub fn as_u64(&self) -> Option<u64> {
-        match self {
-            Self::Number(text) => text.parse().ok(),
-            _ => None,
-        }
-    }
-
-    /// Read a signed integer.
-    #[must_use]
-    pub fn as_i64(&self) -> Option<i64> {
-        match self {
-            Self::Number(text) => text.parse().ok(),
-            _ => None,
-        }
-    }
-
-    /// Borrow an array.
-    #[must_use]
-    pub fn as_array(&self) -> Option<&[Self]> {
-        match self {
-            Self::Array(values) => Some(values),
-            _ => None,
-        }
-    }
-
-    /// Borrow object members.
-    #[must_use]
-    pub fn as_object(&self) -> Option<&[(String, Self)]> {
-        match self {
-            Self::Object(values) => Some(values),
-            _ => None,
-        }
-    }
-
-    /// JSON type name for diagnostics.
-    #[must_use]
-    pub fn type_name(&self) -> &'static str {
-        match self {
-            Self::Null => "null",
-            Self::Bool(_) => "boolean",
-            Self::Number(_) => "number",
-            Self::String(_) => "string",
-            Self::Array(_) => "array",
-            Self::Object(_) => "object",
-        }
-    }
-}
 
 /// JSON syntax or limit error.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -196,9 +69,10 @@ impl std::error::Error for JsonError {}
 
 /// Parse a complete JSON document into a typed DTO with `serde-json-core`.
 ///
-/// Bounds enforced here (on top of the caller's body cap): nesting depth and
-/// string-token length (pre-scan), plus the `serde-json-core` grammar itself
-/// (no floats into integer fields, no leading zeroes, no trailing data).
+/// Bounds enforced here (on top of the caller's body cap): nesting depth,
+/// string length, container sizes and number digits (pre-scan), plus the
+/// `serde-json-core` grammar itself (no floats into integer fields, no
+/// leading zeroes, no trailing data, valid escapes and surrogates).
 /// Duplicate keys for known DTO fields are rejected by the derived
 /// `Deserialize` impls.
 ///
@@ -215,60 +89,54 @@ where
         // `from_slice` borrows strings without unescaping; the escaped
         // variant copies decoded strings into a scratch buffer sized by the
         // (already bounded) input, which is what owned DTO fields need.
+        // Trailing non-whitespace is rejected by the crate's `end()` check.
         let mut unescape_buffer = vec![0u8; input.len()];
-        let (value, consumed) =
-            serde_json_core::from_slice_escaped::<T>(input, &mut unescape_buffer)
-                .map_err(|error| JsonError::new(0, error.to_string()))?;
-        if input[consumed..]
-            .iter()
-            .any(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
-        {
-            return Err(JsonError::new(consumed, "trailing characters"));
-        }
+        let (value, _) = serde_json_core::from_slice_escaped::<T>(input, &mut unescape_buffer)
+            .map_err(|error| JsonError::new(0, error.to_string()))?;
         Ok(value)
     }
     #[cfg(not(feature = "api-json"))]
     {
-        let _ = input;
         Err(JsonError::new(0, "JSON is not enabled in this build"))
     }
 }
 
-/// Serialize a value to compact JSON. Values this module constructed are
-/// always serializable; on the (unreachable) failure path `null` is returned
-/// rather than panicking.
+/// Serialize a typed DTO to compact JSON. DTOs built by the handlers are
+/// always serializable; on the (unreachable) failure path `null` is
+/// returned rather than panicking.
 #[must_use]
-pub fn encode(value: &Value) -> String {
-    #[cfg(feature = "api-json")]
-    {
-        encode_core(value).unwrap_or_else(|| "null".to_owned())
-    }
-    #[cfg(not(feature = "api-json"))]
-    {
-        let mut out = String::new();
-        encode_manual(value, &mut out);
-        out
-    }
+pub fn encode<T>(value: &T) -> String
+where
+    T: serde::Serialize + ?Sized,
+{
+    encode_core(value).unwrap_or_else(|| "null".to_owned())
 }
 
-/// Encode a JSON string literal, including the surrounding quotes.
-pub fn encode_string(text: &str, out: &mut String) {
-    #[cfg(feature = "api-json")]
-    {
-        match encode_core(&Value::String(text.to_owned())) {
-            Some(encoded) => out.push_str(&encoded),
-            None => encode_string_manual(text, out),
+fn encode_core<T: serde::Serialize + ?Sized>(value: &T) -> Option<String> {
+    // serde-json-core serializes into a caller-provided slice; grow the
+    // buffer until the document fits, bounded by MAX_ENCODED.
+    let mut capacity = 512usize;
+    loop {
+        let mut buffer = vec![0u8; capacity];
+        match serde_json_core::to_slice(value, &mut buffer) {
+            Ok(length) => {
+                buffer.truncate(length);
+                return String::from_utf8(buffer).ok();
+            }
+            Err(serde_json_core::ser::Error::BufferFull) if capacity < MAX_ENCODED => {
+                capacity = (capacity * 8).min(MAX_ENCODED);
+            }
+            Err(_) => return None,
         }
-    }
-    #[cfg(not(feature = "api-json"))]
-    {
-        encode_string_manual(text, out)
     }
 }
 
 /// Reject documents nested deeper than [`MAX_DEPTH`] before the recursive
-/// deserializer sees them. The scan is string-aware so brackets inside string
-/// literals do not count.
+/// deserializer sees them, and enforce the string/container/number limits
+/// the crate does not know about. The scan is string-aware so brackets
+/// inside string literals do not count. Grammar validity (escapes,
+/// surrogates, UTF-8) is left to the deserializer; this pass only measures
+/// decoded string lengths.
 fn check_bounds(input: &[u8]) -> Result<(), JsonError> {
     // The deserializer checks grammar; count tokens even in ignored fields.
     let mut stack: Vec<(u8, usize, bool)> = Vec::new();
@@ -321,30 +189,33 @@ fn check_bounds(input: &[u8]) -> Result<(), JsonError> {
                         1
                     } else if input.get(i) == Some(&b'u') {
                         i += 1;
-                        let unit = |at: usize| {
-                            input
-                                .get(at..at + 4)
-                                .and_then(|s| std::str::from_utf8(s).ok())
-                                .and_then(|s| u16::from_str_radix(s, 16).ok())
-                                .ok_or_else(|| JsonError::new(at, "invalid Unicode escape"))
+                        // Decoded length of the \uXXXX unit; invalid hex and
+                        // lone surrogates count as 1 here and are rejected
+                        // by the deserializer. A high surrogate counts as
+                        // the 4-byte pair it must be followed by.
+                        let unit = input.get(i..i + 4).and_then(|text| {
+                            std::str::from_utf8(text)
+                                .ok()
+                                .and_then(|text| u16::from_str_radix(text, 16).ok())
+                        });
+                        let (decoded, high_surrogate) = match unit {
+                            Some(0xd800..=0xdbff) => (4, true),
+                            Some(0xdc00..=0xdfff) => (0, false),
+                            Some(n) => (
+                                char::from_u32(u32::from(n)).map_or(1, |ch| ch.len_utf8()),
+                                false,
+                            ),
+                            None => (1, false),
                         };
-                        let n = unit(i)?;
-                        i += 4;
-                        if (0xd800..=0xdbff).contains(&n) {
-                            if input.get(i..i + 2) != Some(b"\\u")
-                                || !(0xdc00..=0xdfff).contains(&unit(i + 2)?)
-                            {
-                                return Err(JsonError::new(i, "invalid surrogate pair"));
-                            }
-                            i += 6;
-                            4
-                        } else {
-                            char::from_u32(n.into())
-                                .ok_or_else(|| JsonError::new(i, "invalid surrogate"))?
-                                .len_utf8()
+                        i = i.saturating_add(4);
+                        if high_surrogate && input.get(i..i + 2) == Some(b"\\u") {
+                            i = i.saturating_add(6);
                         }
-                    } else {
+                        decoded
+                    } else if i < input.len() {
                         i += 1;
+                        1
+                    } else {
                         1
                     };
                     if len > MAX_STRING {
@@ -375,121 +246,6 @@ fn check_bounds(input: &[u8]) -> Result<(), JsonError> {
     Ok(())
 }
 
-#[cfg(feature = "api-json")]
-fn encode_core(value: &Value) -> Option<String> {
-    // serde-json-core serializes into a caller-provided slice; grow the
-    // buffer until the document fits, bounded by MAX_ENCODED.
-    let mut capacity = 512usize;
-    loop {
-        let mut buffer = vec![0u8; capacity];
-        match serde_json_core::to_slice(value, &mut buffer) {
-            Ok(length) => {
-                return String::from_utf8(buffer[..length].to_vec()).ok();
-            }
-            Err(serde_json_core::ser::Error::BufferFull) if capacity < MAX_ENCODED => {
-                capacity = (capacity * 8).min(MAX_ENCODED);
-            }
-            Err(_) => return None,
-        }
-    }
-}
-
-#[cfg(feature = "api-json")]
-impl serde::Serialize for Value {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        use serde::ser::{SerializeMap, SerializeSeq};
-        match self {
-            Self::Null => serializer.serialize_unit(),
-            Self::Bool(value) => serializer.serialize_bool(*value),
-            Self::Number(text) => {
-                if let Ok(value) = text.parse::<u64>() {
-                    serializer.serialize_u64(value)
-                } else if let Ok(value) = text.parse::<i64>() {
-                    serializer.serialize_i64(value)
-                } else {
-                    // serde-json-core cannot emit i128; this branch is only
-                    // reachable for hand-built out-of-range Number values.
-                    serializer.serialize_str(text)
-                }
-            }
-            Self::String(text) => serializer.serialize_str(text),
-            Self::Array(values) => {
-                let mut seq = serializer.serialize_seq(Some(values.len()))?;
-                for value in values {
-                    seq.serialize_element(value)?;
-                }
-                seq.end()
-            }
-            Self::Object(members) => {
-                let mut map = serializer.serialize_map(Some(members.len()))?;
-                for (key, value) in members {
-                    map.serialize_entry(key, value)?;
-                }
-                map.end()
-            }
-        }
-    }
-}
-
-// Manual encoder used only in builds without the `api-json` feature, and as
-// the fallback for `encode_string` if the core serializer ever fails.
-#[cfg(not(feature = "api-json"))]
-fn encode_manual(value: &Value, out: &mut String) {
-    match value {
-        Value::Null => out.push_str("null"),
-        Value::Bool(true) => out.push_str("true"),
-        Value::Bool(false) => out.push_str("false"),
-        Value::Number(text) => out.push_str(text),
-        Value::String(text) => encode_string_manual(text, out),
-        Value::Array(values) => {
-            out.push('[');
-            for (index, item) in values.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                encode_manual(item, out);
-            }
-            out.push(']');
-        }
-        Value::Object(members) => {
-            out.push('{');
-            for (index, (key, item)) in members.iter().enumerate() {
-                if index > 0 {
-                    out.push(',');
-                }
-                encode_string_manual(key, out);
-                out.push(':');
-                encode_manual(item, out);
-            }
-            out.push('}');
-        }
-    }
-}
-
-fn encode_string_manual(text: &str, out: &mut String) {
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            character if u32::from(character) < 0x20 => {
-                use std::fmt::Write as _;
-                let _ = write!(out, "\\u{:04x}", u32::from(character));
-            }
-            character => out.push(character),
-        }
-    }
-    out.push('"');
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -498,6 +254,13 @@ mod tests {
     struct Doc {
         a: Option<u64>,
         c: Option<String>,
+    }
+
+    #[cfg(feature = "api-json")]
+    #[derive(Debug, serde::Serialize, PartialEq)]
+    struct DocOut<'a> {
+        a: u64,
+        c: &'a str,
     }
 
     #[derive(Debug, Default, serde::Deserialize, PartialEq)]
@@ -514,14 +277,27 @@ mod tests {
         let doc: Doc = from_slice(text).expect("parse");
         assert_eq!(doc.a, Some(1));
         assert_eq!(doc.c.as_deref(), Some("x\n\u{e9}"));
-        let value = Value::object(vec![
-            ("a".to_owned(), Value::uint(1)),
-            ("c".to_owned(), Value::string("x\n\u{e9}\u{1f600}")),
-        ]);
-        let encoded = encode(&value);
+        let encoded = encode(&DocOut {
+            a: 1,
+            c: "x\n\u{e9}\u{1f600}",
+        });
         let reparsed: Doc = from_slice(encoded.as_bytes()).expect("reparse");
         assert_eq!(reparsed.a, Some(1));
         assert_eq!(reparsed.c.as_deref(), Some("x\n\u{e9}\u{1f600}"));
+    }
+
+    #[test]
+    fn encodes_typed_dtos() {
+        #[derive(serde::Serialize)]
+        struct Out {
+            big: u64,
+            neg: i64,
+        }
+        let built = Out {
+            big: u64::MAX,
+            neg: -42,
+        };
+        assert_eq!(encode(&built), "{\"big\":18446744073709551615,\"neg\":-42}");
     }
 
     #[cfg(feature = "api-json")]
@@ -531,11 +307,6 @@ mod tests {
             from_slice(br#"{"big":18446744073709551615,"neg":-42}"#).expect("parse");
         assert_eq!(value.big, Some(u64::MAX));
         assert_eq!(value.neg, Some(-42));
-        let built = Value::object(vec![
-            ("big".to_owned(), Value::uint(u64::MAX)),
-            ("neg".to_owned(), Value::int(-42)),
-        ]);
-        assert_eq!(encode(&built), "{\"big\":18446744073709551615,\"neg\":-42}");
     }
 
     #[test]
@@ -636,39 +407,20 @@ mod tests {
 
     #[test]
     fn escapes_control_characters_on_output() {
-        let value = Value::string("a\u{0}b\n");
-        assert_eq!(encode(&value), "\"a\\u0000b\\n\"");
+        assert_eq!(encode(&"a\u{0}b\n"), "\"a\\u0000b\\n\"");
     }
 
     #[test]
-    fn encode_string_escapes_quotes_and_backslashes() {
-        let mut out = String::new();
-        encode_string("say \"hi\" \\ done", &mut out);
-        assert_eq!(out, "\"say \\\"hi\\\" \\\\ done\"");
+    fn escapes_quotes_and_backslashes_in_strings() {
+        let encoded = encode(&"say \"hi\" \\ done");
+        assert_eq!(encoded, "\"say \\\"hi\\\" \\\\ done\"");
         #[cfg(feature = "api-json")]
         assert_eq!(
-            from_slice::<String>(out.as_bytes())
+            from_slice::<String>(encoded.as_bytes())
                 .expect("parse")
                 .as_str(),
             "say \"hi\" \\ done"
         );
-    }
-
-    #[test]
-    fn value_accessors_read_constructed_values() {
-        let value = Value::object(vec![
-            ("name".to_owned(), Value::string("router.lan")),
-            ("ttl".to_owned(), Value::uint(77)),
-            ("on".to_owned(), Value::Bool(true)),
-        ]);
-        assert_eq!(
-            value.get("name").and_then(Value::as_str),
-            Some("router.lan")
-        );
-        assert_eq!(value.get("ttl").and_then(Value::as_u64), Some(77));
-        assert_eq!(value.get("on").and_then(Value::as_bool), Some(true));
-        assert_eq!(value.get("ttl").map(Value::type_name), Some("number"));
-        assert_eq!(Value::Null.type_name(), "null");
     }
 
     #[cfg(not(feature = "api-json"))]
@@ -676,6 +428,7 @@ mod tests {
     fn disabled() {
         assert!(from_slice::<Doc>(b"{}").is_err());
     }
+
     #[test]
     fn boundaries() {
         for extra in 0..=1 {
@@ -691,7 +444,11 @@ mod tests {
                 "1".repeat(20 + extra),
                 format!("\"{}\"", r"\u0061".repeat(MAX_STRING + extra)),
             ] {
-                assert_eq!(check_bounds(text.as_bytes()).is_ok(), extra == 0);
+                assert_eq!(
+                    check_bounds(text.as_bytes()).is_ok(),
+                    extra == 0,
+                    "{text:.40}"
+                );
             }
         }
     }
