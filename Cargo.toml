@@ -1,0 +1,121 @@
+[package]
+name = "dnxpro"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.99"
+description = "Memory-bounded DNS forwarder with a durable admin store, unix control plane and HTTP API"
+license = "Apache-2.0"
+publish = false
+
+[features]
+default = ["server", "tool", "api", "api-json"]
+server = ["dep:coordinode-lsm-tree"]
+tool = []
+api = [
+    "dep:bytes",
+    "dep:http-body-util",
+    "dep:hyper",
+    "dep:hyper-util",
+    "dep:serde-json-core",
+    "dep:sha2",
+    "dep:subtle",
+    "dep:tokio",
+]
+api-json = ["api"]
+test-util = []
+
+[[bin]]
+name = "dnxpro"
+path = "src/bin/dnxpro.rs"
+required-features = ["server"]
+
+[[bin]]
+name = "dnxtool"
+path = "src/bin/dnxtool.rs"
+required-features = ["tool"]
+
+[[bin]]
+name = "dnxapi"
+path = "src/bin/dnxapi.rs"
+required-features = ["api"]
+
+[[test]]
+name = "api_contract"
+required-features = ["server", "api", "api-json"]
+
+[dependencies]
+buffa = { version = "=0.9.2", default-features = false, features = ["std", "text"] }
+crc32c = "0.6"
+getrandom = "0.3"
+libc = "0.2"
+log = "0.4"
+serde = { version = "1", features = ["derive"] }
+signal-hook = "0.3"
+thiserror = "2"
+toml = "0.9"
+
+bytes = { version = "1", optional = true }
+http-body-util = { version = "0.1", optional = true }
+hyper = { version = "1", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio", "server", "http1"], optional = true }
+serde-json-core = { version = "0.7", default-features = false, optional = true }
+sha2 = { version = "0.10", optional = true }
+subtle = { version = "2", optional = true }
+tokio = { version = "1", features = [
+    "rt-multi-thread",
+    "net",
+    "macros",
+    "signal",
+    "time",
+    "io-util",
+    "sync",
+], optional = true }
+io-uring = { version = "=0.7.17", default-features = false }
+# Critical storage engine (plan section 4.1): pinned git revision, used only
+# by src/storage in the dnxpro daemon. No `parallel` feature (one controlled
+# compaction worker); file backend is the raw io_uring backend.
+coordinode-lsm-tree = { git = "https://github.com/structured-world/coordinode-lsm-tree", rev = "708fe5fd62a5b5d36011ef031185c6f7860fc39d", default-features = false, features = ["std", "io-uring-raw"], optional = true }
+
+[build-dependencies]
+buffa-build = "=0.9.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = "z"
+overflow-checks = false
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+# The daemon's own hot paths (codec, pipeline, forwarding, storage glue)
+# are latency-critical on the single Cortex-A7 core; at the global
+# opt-level "z" they run ~40% slower for a ~5% size saving (measured).
+# Dependencies (notably the LSM engine) stay at "z" for size.
+[profile.release.package.dnxpro]
+opt-level = "s"
+
+[profile.dev]
+debug = 1
+
+[lints.rust]
+unsafe_code = "deny"
+unused_qualifications = "warn"
+unreachable_pub = "warn"
+rust_2018_idioms = { level = "warn", priority = -1 }
+
+[lints.clippy]
+all = { level = "warn", priority = -3 }
+correctness = { level = "deny", priority = -1 }
+suspicious = { level = "warn", priority = -2 }
+complexity = { level = "warn", priority = -2 }
+perf = { level = "warn", priority = -2 }
+style = { level = "warn", priority = -2 }
+unwrap_used = "warn"
+expect_used = "warn"
+# Generated Buffa code (src/proto via include!) and hand-written config
+# defaults intentionally do not use derive(Default).
+derivable_impls = "allow"
+match_single_binding = "allow"

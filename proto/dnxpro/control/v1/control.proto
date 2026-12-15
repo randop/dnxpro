@@ -1,0 +1,340 @@
+syntax = "proto3";
+
+package dnxpro.control.v1;
+
+// Binary control protocol carried over a length-prefixed unix stream socket
+// (u32 big-endian length + this message). It is deliberately small and
+// versioned; the REST layer is a translation of exactly these requests.
+
+enum StatusCode {
+  STATUS_CODE_UNSPECIFIED = 0;
+  OK = 1;
+  INVALID_ARGUMENT = 2;
+  NOT_FOUND = 3;
+  ALREADY_EXISTS = 4;
+  PERMISSION_DENIED = 5;
+  RESOURCE_EXHAUSTED = 6;
+  FAILED_PRECONDITION = 7;
+  UNAVAILABLE = 8;
+  INTERNAL = 9;
+  UNSUPPORTED_VERSION = 10;
+  UNIMPLEMENTED = 11;
+}
+
+message Status {
+  StatusCode code = 1;
+  string message = 2;
+}
+
+message Empty {}
+
+message Record {
+  string name = 1;
+  uint32 rtype = 2;
+  uint32 class = 3;
+  uint32 ttl = 4;
+  repeated string rdata = 5;
+}
+
+message Zone {
+  string apex = 1;
+  uint32 class = 2;
+  uint32 serial = 3;
+  bool authoritative = 4;
+  uint64 record_count = 5;
+}
+
+message UpstreamInfo {
+  string address = 1;
+  bool healthy = 2;
+  uint32 consecutive_failures = 3;
+  uint64 queries = 4;
+  uint64 timeouts = 5;
+  uint64 failures = 6;
+}
+
+message Counter {
+  string name = 1;
+  uint64 value = 2;
+}
+
+message LatencyBucket {
+  uint64 upper_micros = 1;
+  uint64 count = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Status and statistics
+// ---------------------------------------------------------------------------
+
+message StatusRequest {}
+
+message StatusResponse {
+  string version = 1;
+  string engine = 2;
+  string io_uring_tier = 3;
+  bool ready = 4;
+  uint64 uptime_seconds = 5;
+  uint64 storage_generation = 6;
+  uint32 record_count = 7;
+  uint32 zone_count = 8;
+  repeated string listeners = 9;
+  repeated UpstreamInfo upstreams = 10;
+  uint64 index_bytes = 11;
+  string forward_mode = 12;
+}
+
+message StatsRequest {}
+
+message StatsResponse {
+  repeated Counter counters = 1;
+  repeated LatencyBucket latency = 2;
+  uint64 rss_bytes = 3;
+  uint32 open_fds = 4;
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics query
+// ---------------------------------------------------------------------------
+
+message QueryRequest {
+  string name = 1;
+  uint32 rtype = 2;
+  string client = 3;
+  bool trace = 4;
+}
+
+message QueryResponse {
+  uint32 rcode = 1;
+  repeated Record answers = 2;
+  repeated Record authority = 3;
+  repeated Record additional = 4;
+  string source = 5;
+  uint64 elapsed_micros = 6;
+  repeated string trace = 7;
+}
+
+// ---------------------------------------------------------------------------
+// Admin read cache (the whole admin dataset, resident in RAM)
+// ---------------------------------------------------------------------------
+
+message CacheRequest {
+  enum Action {
+    STAT = 0;
+    FLUSH_ALL = 1;
+    FLUSH_NAME = 2;
+    DUMP = 3;
+  }
+
+  Action action = 1;
+  string name = 2;
+  uint32 limit = 3;
+}
+
+message CacheResponse {
+  uint64 bytes = 1;
+  uint32 records = 2;
+  uint32 zones = 3;
+  repeated Record entries = 4;
+  uint64 generation = 5;
+}
+
+// ---------------------------------------------------------------------------
+// Local records and zones
+// ---------------------------------------------------------------------------
+
+message RecordRequest {
+  enum Action {
+    PUT = 0;
+    GET = 1;
+    DELETE = 2;
+    LIST = 3;
+  }
+
+  optional Action action = 1;
+  Record record = 2;
+  optional uint64 expected_generation = 3;
+  string zone = 4;
+  bytes cursor = 5;
+  uint32 limit = 6;
+}
+
+message RecordResponse {
+  repeated Record records = 1;
+  bytes next_cursor = 2;
+  uint64 generation = 3;
+}
+
+message ZoneRequest {
+  enum Action {
+    ADD = 0;
+    SHOW = 1;
+    DELETE = 2;
+    LIST = 3;
+  }
+
+  optional Action action = 1;
+  Zone zone = 2;
+  optional uint64 expected_generation = 3;
+  bytes cursor = 4;
+  uint32 limit = 5;
+}
+
+message ZoneResponse {
+  repeated Zone zones = 1;
+  bytes next_cursor = 2;
+  uint64 generation = 3;
+}
+
+// ---------------------------------------------------------------------------
+// Rules (reserved for the deferred rules engine)
+// ---------------------------------------------------------------------------
+
+message RuleRequest {
+  enum Action {
+    LIST = 0;
+    ADD = 1;
+    UPDATE = 2;
+    DELETE = 3;
+    TEST = 4;
+    IMPORT_LIST = 5;
+  }
+
+  Action action = 1;
+  uint64 id = 2;
+}
+
+message RuleResponse {}
+
+// ---------------------------------------------------------------------------
+// Upstreams
+// ---------------------------------------------------------------------------
+
+message UpstreamRequest {
+  enum Action {
+    LIST = 0;
+    HEALTH = 1;
+  }
+
+  Action action = 1;
+  string id = 2;
+}
+
+message UpstreamResponse {
+  repeated UpstreamInfo upstreams = 1;
+  string mode = 2;
+}
+
+// ---------------------------------------------------------------------------
+// Configuration, storage, logging and lifecycle
+// ---------------------------------------------------------------------------
+
+message ConfigRequest {
+  enum Action {
+    SHOW = 0;
+    RELOAD = 1;
+    CHECK = 2;
+  }
+
+  Action action = 1;
+  string toml = 2;
+}
+
+message ConfigResponse {
+  string toml = 1;
+  repeated string warnings = 2;
+}
+
+message StorageRequest {
+  enum Action {
+    STATUS = 0;
+    FLUSH = 1;
+    COMPACT = 2;
+    VERIFY = 3;
+    EXPORT = 4;
+    IMPORT = 5;
+  }
+
+  Action action = 1;
+  string path = 2;
+  optional uint64 expected_generation = 3;
+}
+
+message StorageResponse {
+  uint64 generation = 1;
+  uint64 records = 2;
+  uint64 zones = 3;
+  uint64 snapshot_bytes = 4;
+  string message = 5;
+}
+
+message LogRequest {
+  enum Action {
+    SET_LEVEL = 0;
+    TAIL = 1;
+  }
+
+  optional Action action = 1;
+  string level = 2;
+  uint32 limit = 3;
+}
+
+message LogResponse {
+  string level = 1;
+  repeated string lines = 2;
+}
+
+message ShutdownRequest {
+  bool force = 1;
+}
+
+message ShutdownResponse {
+  string message = 1;
+}
+
+// ---------------------------------------------------------------------------
+// Envelope
+// ---------------------------------------------------------------------------
+
+message Request {
+  uint32 protocol_version = 1;
+  uint64 request_id = 2;
+
+  oneof body {
+    StatusRequest status = 10;
+    StatsRequest stats = 11;
+    QueryRequest query = 12;
+    CacheRequest cache = 13;
+    RecordRequest record = 14;
+    ZoneRequest zone = 15;
+    RuleRequest rule = 16;
+    UpstreamRequest upstream = 17;
+    ConfigRequest config = 18;
+    StorageRequest storage = 19;
+    LogRequest log = 20;
+    ShutdownRequest shutdown = 21;
+  }
+}
+
+message Response {
+  uint32 protocol_version = 1;
+  uint64 request_id = 2;
+  Status status = 3;
+  bytes next_cursor = 4;
+
+  oneof body {
+    StatusResponse status_response = 10;
+    StatsResponse stats = 11;
+    QueryResponse query = 12;
+    CacheResponse cache = 13;
+    RecordResponse record = 14;
+    ZoneResponse zone = 15;
+    RuleResponse rule = 16;
+    UpstreamResponse upstream = 17;
+    ConfigResponse config = 18;
+    StorageResponse storage = 19;
+    LogResponse log = 20;
+    ShutdownResponse shutdown = 21;
+    Empty empty = 22;
+  }
+}

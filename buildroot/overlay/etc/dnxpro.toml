@@ -1,0 +1,52 @@
+# dnxpro sample configuration for the target image.
+# Private/loopback ACL by default: never an open resolver.
+# Edit upstreams, then validate with: dnxpro --config /etc/dnxpro.toml --check
+
+[server]
+listen = ["0.0.0.0:53", "[::]:53"]
+control_socket = "/run/dnxpro.sock"
+max_inflight = 64
+udp_recv_slots = 8
+tcp_max_conns = 32
+edns_udp_max = 1232
+domain_needed = true
+bogus_priv = true
+workers = 2
+tcp_idle_seconds = 30
+
+[acl]
+allow = ["127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "fc00::/7", "::1/128"]
+
+[forward]
+mode = "failover"
+timeout_ms = 5000
+# upstreams = ["192.168.1.1", "192.168.1.2#5353"]
+
+[[forward.domain]]
+suffix = "lan"
+local_only = true
+
+[admin_index]
+ram_bytes = 2097152
+max_records = 10000
+
+[local]
+hosts_files = ["/etc/hosts"]
+
+[[local.address]]
+name = "router.lan"
+addr = ["192.168.1.1"]
+
+[storage]
+path = "/var/lib/dnxpro"
+require_io_uring = true
+
+[storage.commit]
+max_commits_per_minute = 12
+
+[control]
+# admin_gids = [1000]  # service group allowed to mutate via the control socket
+
+[log]
+level = "info"
+ring_bytes = 65536

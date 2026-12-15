@@ -1,0 +1,62 @@
+#!/bin/sh
+# S51dnxpro — start the DNS daemon after the persistent volume is mounted.
+# The control socket and runtime files live on tmpfs (/run), never on UBIFS.
+
+DAEMON=/usr/sbin/dnxpro
+CONFIG=/etc/dnxpro.toml
+PIDFILE=/run/dnxpro.pid
+SOCKET=/run/dnxpro.sock
+
+start() {
+    [ -x "$DAEMON" ] || { echo "dnxpro: $DAEMON missing"; return 1; }
+    mkdir -p /var/lib/dnxpro
+    if [ -e "$PIDFILE" ] && kill -0 "$(cat "$PIDFILE" 2>/dev/null)" 2>/dev/null; then
+        echo "dnxpro: already running"; return 0
+    fi
+    printf 'Starting dnxpro: '
+    start-stop-daemon -S -b -m -p "$PIDFILE" -x "$DAEMON" -- --config "$CONFIG" || return 1
+    launched_pid=''
+    # Wait (bounded) for the control socket to appear: ready means the
+    # daemon bound its listeners and opened the store.
+    i=0
+    while [ $i -lt 50 ]; do
+        if [ -s "$PIDFILE" ]; then
+            pid=$(cat "$PIDFILE")
+            kill -0 "$pid" 2>/dev/null || break
+            [ -n "$launched_pid" ] || launched_pid=$pid
+            [ "$pid" = "$launched_pid" ] || break
+            if [ -S "$SOCKET" ]; then echo ready; return 0; fi
+        fi
+        sleep 0.2 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
+    if [ -n "$launched_pid" ] && [ "$(cat "$PIDFILE" 2>/dev/null)" = "$launched_pid" ]; then
+        start-stop-daemon -K -p "$PIDFILE" -x "$DAEMON" -s TERM
+    fi
+    echo "failed to become ready" >&2
+    return 1
+}
+
+stop() {
+    printf 'Stopping dnxpro: '
+    if [ -f "$PIDFILE" ]; then
+        start-stop-daemon -K -p "$PIDFILE" -s TERM
+        i=0
+        while [ -e "$PIDFILE" ] && [ $i -lt 25 ]; do
+            sleep 0.2 2>/dev/null || sleep 1
+            i=$((i + 1))
+        done
+        start-stop-daemon -K -p "$PIDFILE" -s KILL 2>/dev/null || true
+    fi
+    rm -f "$PIDFILE"
+    echo "done"
+}
+
+restart() { stop; start; }
+
+case "$1" in
+    start) start ;;
+    stop) stop ;;
+    restart|reload) restart ;;
+    *) echo "Usage: $0 {start|stop|restart}" >&2; exit 1 ;;
+esac
